@@ -39,13 +39,42 @@ pub enum SyncOutcome {
     StaleReset,
 }
 
-/// The result of `apply_pull_batch`: whether the batch applied and, when it
-/// did, how many events were newly inserted (0 on `StaleReset`, and also 0
-/// when every pulled event was already present by uuid).
+/// The result of `apply_sync_response` or `apply_pull_batch`: whether the
+/// response applied and how many pulled events were newly inserted (0 on
+/// `StaleReset` or when every pulled event was already present by UUID).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record, Serialize, Deserialize)]
 pub struct PullResult {
     pub outcome: SyncOutcome,
     pub inserted: u32,
+}
+
+/// Local account context and reset generation captured by `prepare_sync`.
+/// The client passes this back to `apply_sync_response` after the request.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncContext {
+    pub context: String,
+    pub reset_epoch: i64,
+}
+
+/// A consistent snapshot of the request fields and their local context.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PreparedSync {
+    pub local_context: SyncContext,
+    pub device_id: String,
+    pub events: Vec<WireEvent>,
+    pub last_server_seq: i64,
+    pub config_json: String,
+}
+
+/// The data the store persists from a successful sync response. The optional
+/// winner ID comes from the server's `active_challenge_conflict` field.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncResponseChanges {
+    pub acked_uuids: Vec<String>,
+    pub config_json: String,
+    pub winner_challenge_id: Option<String>,
+    pub events: Vec<WireEvent>,
+    pub new_last_server_seq: i64,
 }
 
 /// Sanity cap for wire identifiers (uuids, challenge ids, device ids).
@@ -96,8 +125,8 @@ pub struct ConfigExtrasSlot {
 
 /// The config block exchanged in a sync round-trip. Slots are independent:
 /// each merges last-writer-wins on `(updated_at_epoch, device_id)`.
-/// Crosses the FFI as a JSON string (`DromeStore::export_config_state` /
-/// `apply_remote_config`); the server parses the same struct via serde.
+/// Crosses the FFI as a JSON string. The server parses the same struct via
+/// serde.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigBlock {
     #[serde(default)]
@@ -694,16 +723,29 @@ pub(crate) fn get_last_server_seq(conn: &Connection, context: &str) -> Result<i6
 
 pub(crate) fn set_last_server_seq(conn: &Connection, context: &str, seq: i64) -> Result<()> {
     validate_context(context)?;
-    if seq < 0 {
-        return Err(DromeError::InvalidArgument(
-            "last_server_seq must be >= 0".into(),
-        ));
-    }
+    validate_server_seq(seq)?;
     ensure_state_row(conn, context)?;
     conn.execute(
         "UPDATE sync_state SET last_server_seq = ?1 WHERE context = ?2",
         params![seq, context],
     )?;
+    Ok(())
+}
+
+/// Advance the cursor while holding the response's write transaction. A
+/// delayed response from the same reset epoch may carry an older cursor.
+pub(crate) fn advance_last_server_seq(conn: &Connection, context: &str, seq: i64) -> Result<()> {
+    validate_server_seq(seq)?;
+    let current = get_last_server_seq(conn, context)?;
+    set_last_server_seq(conn, context, current.max(seq))
+}
+
+fn validate_server_seq(seq: i64) -> Result<()> {
+    if seq < 0 {
+        return Err(DromeError::InvalidArgument(
+            "last_server_seq must be >= 0".into(),
+        ));
+    }
     Ok(())
 }
 

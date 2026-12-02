@@ -690,6 +690,13 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
     func applyRemoteEvents(events: [UniWireEvent]) throws  -> UInt32
     
     /**
+     * Apply the response using the local context returned by `prepare_sync`.
+     * A reset invalidates the response. All writes commit together so an
+     * error leaves the response safe to retry with the same context.
+     */
+    func applySyncResponse(localContext: SyncContext, response: SyncResponseChanges) throws  -> PullResult
+    
+    /**
      * Inserts one `day_backfilled` event per day, all in a single transaction.
      */
     func backfillDays(days: [UniBackfilledDay], now: LocalInstant) throws 
@@ -777,6 +784,13 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
      */
     func logWaterAdjustment(ml: Int64, now: LocalInstant, effectiveDate: String?) throws  -> UniLogResult
     
+    /**
+     * Companion-device water command with a caller-owned UUID. Replaying the
+     * same UUID is a successful no-op, so a Wear DataItem can be retried until
+     * its phone ack arrives without ever double-counting the pour.
+     */
+    func logWaterIdempotent(commandUuid: String, ml: Int64, now: LocalInstant) throws  -> UniLogResult
+    
     func logWorkout(durationMin: UInt32, outdoor: Bool, note: String?, startedAt: LocalInstant?, now: LocalInstant, effectiveDate: String?) throws  -> UniLogResult
     
     /**
@@ -786,6 +800,13 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
      * `photo_ref` stripped at this boundary (the local rows keep theirs).
      */
     func pendingEvents(context: String, limit: UInt32) throws  -> [UniWireEvent]
+    
+    /**
+     * Prepare the request fields and local context from one SQLite snapshot.
+     * The event batch is capped at `limit`. The transaction can mint this
+     * store's device ID on first use. Only `local_context` stays on-device.
+     */
+    func prepareSync(context: String, limit: UInt32) throws  -> PreparedSync
     
     /**
      * Wipes EVERYTHING — challenge, events, container presets, extra defs —
@@ -1117,6 +1138,22 @@ open func applyRemoteEvents(events: [UniWireEvent])throws  -> UInt32  {
 }
     
     /**
+     * Apply the response using the local context returned by `prepare_sync`.
+     * A reset invalidates the response. All writes commit together so an
+     * error leaves the response safe to retry with the same context.
+     */
+open func applySyncResponse(localContext: SyncContext, response: SyncResponseChanges)throws  -> PullResult  {
+    return try  FfiConverterTypePullResult_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
+        uniffiCallStatus in
+    uniffi_drome_core_fn_method_dromestore_apply_sync_response(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeSyncContext_lower(localContext),
+        FfiConverterTypeSyncResponseChanges_lower(response),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Inserts one `day_backfilled` event per day, all in a single transaction.
      */
 open func backfillDays(days: [UniBackfilledDay], now: LocalInstant)throws   {try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
@@ -1392,6 +1429,23 @@ open func logWaterAdjustment(ml: Int64, now: LocalInstant, effectiveDate: String
 })
 }
     
+    /**
+     * Companion-device water command with a caller-owned UUID. Replaying the
+     * same UUID is a successful no-op, so a Wear DataItem can be retried until
+     * its phone ack arrives without ever double-counting the pour.
+     */
+open func logWaterIdempotent(commandUuid: String, ml: Int64, now: LocalInstant)throws  -> UniLogResult  {
+    return try  FfiConverterTypeUniLogResult_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
+        uniffiCallStatus in
+    uniffi_drome_core_fn_method_dromestore_log_water_idempotent(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(commandUuid),
+        FfiConverterInt64.lower(ml),
+        FfiConverterTypeLocalInstant_lower(now),uniffiCallStatus
+    )
+})
+}
+    
 open func logWorkout(durationMin: UInt32, outdoor: Bool, note: String?, startedAt: LocalInstant?, now: LocalInstant, effectiveDate: String?)throws  -> UniLogResult  {
     return try  FfiConverterTypeUniLogResult_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
         uniffiCallStatus in
@@ -1417,6 +1471,22 @@ open func pendingEvents(context: String, limit: UInt32)throws  -> [UniWireEvent]
     return try  FfiConverterSequenceTypeUniWireEvent.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
         uniffiCallStatus in
     uniffi_drome_core_fn_method_dromestore_pending_events(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(context),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Prepare the request fields and local context from one SQLite snapshot.
+     * The event batch is capped at `limit`. The transaction can mint this
+     * store's device ID on first use. Only `local_context` stays on-device.
+     */
+open func prepareSync(context: String, limit: UInt32)throws  -> PreparedSync  {
+    return try  FfiConverterTypePreparedSync_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
+        uniffiCallStatus in
+    uniffi_drome_core_fn_method_dromestore_prepare_sync(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(context),
         FfiConverterUInt32.lower(limit),uniffiCallStatus
@@ -1814,9 +1884,78 @@ public func FfiConverterTypeLocalInstant_lower(_ value: LocalInstant) -> RustBuf
 
 
 /**
- * The result of `apply_pull_batch`: whether the batch applied and, when it
- * did, how many events were newly inserted (0 on `StaleReset`, and also 0
- * when every pulled event was already present by uuid).
+ * A consistent snapshot of the request fields and their local context.
+ */
+public struct PreparedSync: Equatable, Hashable {
+    public var localContext: SyncContext
+    public var deviceId: String
+    public var events: [UniWireEvent]
+    public var lastServerSeq: Int64
+    public var configJson: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(localContext: SyncContext, deviceId: String, events: [UniWireEvent], lastServerSeq: Int64, configJson: String) {
+        self.localContext = localContext
+        self.deviceId = deviceId
+        self.events = events
+        self.lastServerSeq = lastServerSeq
+        self.configJson = configJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PreparedSync: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePreparedSync: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreparedSync {
+        return
+            try PreparedSync(
+                localContext: FfiConverterTypeSyncContext.read(from: &buf), 
+                deviceId: FfiConverterString.read(from: &buf), 
+                events: FfiConverterSequenceTypeUniWireEvent.read(from: &buf), 
+                lastServerSeq: FfiConverterInt64.read(from: &buf), 
+                configJson: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PreparedSync, into buf: inout [UInt8]) {
+        FfiConverterTypeSyncContext.write(value.localContext, into: &buf)
+        FfiConverterString.write(value.deviceId, into: &buf)
+        FfiConverterSequenceTypeUniWireEvent.write(value.events, into: &buf)
+        FfiConverterInt64.write(value.lastServerSeq, into: &buf)
+        FfiConverterString.write(value.configJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedSync_lift(_ buf: RustBuffer) throws -> PreparedSync {
+    return try FfiConverterTypePreparedSync.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedSync_lower(_ value: PreparedSync) -> RustBuffer {
+    return FfiConverterTypePreparedSync.lower(value)
+}
+
+
+/**
+ * The result of `apply_sync_response` or `apply_pull_batch`: whether the
+ * response applied and how many pulled events were newly inserted (0 on
+ * `StaleReset` or when every pulled event was already present by UUID).
  */
 public struct PullResult: Equatable, Hashable {
     public var outcome: SyncOutcome
@@ -1923,6 +2062,134 @@ public func FfiConverterTypeShareCardWorkout_lift(_ buf: RustBuffer) throws -> S
 #endif
 public func FfiConverterTypeShareCardWorkout_lower(_ value: ShareCardWorkout) -> RustBuffer {
     return FfiConverterTypeShareCardWorkout.lower(value)
+}
+
+
+/**
+ * Local account context and reset generation captured by `prepare_sync`.
+ * The client passes this back to `apply_sync_response` after the request.
+ */
+public struct SyncContext: Equatable, Hashable {
+    public var context: String
+    public var resetEpoch: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(context: String, resetEpoch: Int64) {
+        self.context = context
+        self.resetEpoch = resetEpoch
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SyncContext: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncContext: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncContext {
+        return
+            try SyncContext(
+                context: FfiConverterString.read(from: &buf), 
+                resetEpoch: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SyncContext, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.context, into: &buf)
+        FfiConverterInt64.write(value.resetEpoch, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncContext_lift(_ buf: RustBuffer) throws -> SyncContext {
+    return try FfiConverterTypeSyncContext.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncContext_lower(_ value: SyncContext) -> RustBuffer {
+    return FfiConverterTypeSyncContext.lower(value)
+}
+
+
+/**
+ * The data the store persists from a successful sync response. The optional
+ * winner ID comes from the server's `active_challenge_conflict` field.
+ */
+public struct SyncResponseChanges: Equatable, Hashable {
+    public var ackedUuids: [String]
+    public var configJson: String
+    public var winnerChallengeId: String?
+    public var events: [UniWireEvent]
+    public var newLastServerSeq: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ackedUuids: [String], configJson: String, winnerChallengeId: String?, events: [UniWireEvent], newLastServerSeq: Int64) {
+        self.ackedUuids = ackedUuids
+        self.configJson = configJson
+        self.winnerChallengeId = winnerChallengeId
+        self.events = events
+        self.newLastServerSeq = newLastServerSeq
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SyncResponseChanges: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncResponseChanges: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncResponseChanges {
+        return
+            try SyncResponseChanges(
+                ackedUuids: FfiConverterSequenceString.read(from: &buf), 
+                configJson: FfiConverterString.read(from: &buf), 
+                winnerChallengeId: FfiConverterOptionString.read(from: &buf), 
+                events: FfiConverterSequenceTypeUniWireEvent.read(from: &buf), 
+                newLastServerSeq: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SyncResponseChanges, into buf: inout [UInt8]) {
+        FfiConverterSequenceString.write(value.ackedUuids, into: &buf)
+        FfiConverterString.write(value.configJson, into: &buf)
+        FfiConverterOptionString.write(value.winnerChallengeId, into: &buf)
+        FfiConverterSequenceTypeUniWireEvent.write(value.events, into: &buf)
+        FfiConverterInt64.write(value.newLastServerSeq, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncResponseChanges_lift(_ buf: RustBuffer) throws -> SyncResponseChanges {
+    return try FfiConverterTypeSyncResponseChanges.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncResponseChanges_lower(_ value: SyncResponseChanges) -> RustBuffer {
+    return FfiConverterTypeSyncResponseChanges.lower(value)
 }
 
 
@@ -4320,6 +4587,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_drome_core_checksum_method_dromestore_apply_remote_events() != 27145) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_drome_core_checksum_method_dromestore_apply_sync_response() != 61012) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_drome_core_checksum_method_dromestore_backfill_days() != 23733) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4386,10 +4656,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_drome_core_checksum_method_dromestore_log_water_adjustment() != 19858) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_drome_core_checksum_method_dromestore_log_water_idempotent() != 15528) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_drome_core_checksum_method_dromestore_log_workout() != 4364) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_pending_events() != 40141) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_drome_core_checksum_method_dromestore_prepare_sync() != 36460) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_reset_all_data() != 64623) {

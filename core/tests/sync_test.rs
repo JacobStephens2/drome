@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use drome_core::{
-    BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, SyncOutcome, WireEvent,
-    JOB_EXTRA_ID,
+    BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, SyncOutcome,
+    SyncResponseChanges, WireEvent, JOB_EXTRA_ID,
 };
 use tempfile::TempDir;
 
@@ -27,13 +27,15 @@ fn at(date: &str, hour: i64, minute: i64) -> LocalInstant {
 
 fn open_store() -> (TempDir, Arc<DromeStore>) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir
-        .path()
+    let store = DromeStore::open(store_path(&dir)).expect("open store");
+    (dir, store)
+}
+
+fn store_path(dir: &TempDir) -> String {
+    dir.path()
         .join("drome.sqlite")
         .to_string_lossy()
-        .into_owned();
-    let store = DromeStore::open(path).expect("open store");
-    (dir, store)
+        .into_owned()
 }
 
 fn challenge_cfg(start_date: &str, created_at: LocalInstant) -> NewChallenge {
@@ -96,6 +98,231 @@ fn log_mixed_day(store: &DromeStore) {
     store
         .log_extra_done(JOB_EXTRA_ID.into(), at(d, 21, 2), None)
         .expect("extra2");
+}
+
+#[test]
+fn first_sync_applies_config_and_history_together() {
+    let (_da, a) = store_a();
+    log_mixed_day(&a);
+    let (_db, b) = open_store();
+    let now = at("2026-07-04", 22, 0);
+    let source = a.prepare_sync(CTX.into(), 10_000).unwrap();
+    let fresh = b.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert_ne!(fresh.device_id, source.device_id);
+    assert!(fresh.events.is_empty());
+    assert_eq!(fresh.last_server_seq, 0);
+    let photo = source
+        .events
+        .iter()
+        .find(|e| e.kind == "photo_done")
+        .unwrap();
+    assert_eq!(photo.payload_json, r#"{"photo_ref":null}"#);
+    assert!(a.export_json(now).unwrap().contains("/photos/day14.jpg"));
+
+    let event_count = source.events.len() as u32;
+    let response = SyncResponseChanges {
+        acked_uuids: vec![],
+        config_json: source.config_json,
+        winner_challenge_id: None,
+        events: source.events,
+        new_last_server_seq: 11,
+    };
+    let result = b
+        .apply_sync_response(fresh.local_context.clone(), response.clone())
+        .unwrap();
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    assert_eq!(result.inserted, event_count);
+    assert_eq!(b.active_challenge().unwrap(), a.active_challenge().unwrap());
+    assert_eq!(
+        b.day_state("2026-07-04".into(), now).unwrap(),
+        a.day_state("2026-07-04".into(), now).unwrap()
+    );
+
+    let next = b.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert_eq!(next.device_id, fresh.device_id);
+    assert_eq!(next.last_server_seq, 11);
+    assert!(
+        next.events.is_empty(),
+        "remote-origin events are not pushed"
+    );
+    assert_eq!(
+        b.apply_sync_response(fresh.local_context, response)
+            .unwrap()
+            .inserted,
+        0,
+        "replayed events are deduplicated by UUID"
+    );
+}
+
+#[test]
+fn sync_applies_config_only_and_scopes_watermarks_to_the_prepared_context() {
+    let (_da, a) = store_a();
+    log_mixed_day(&a);
+    let initial = a.prepare_sync(CTX.into(), 10_000).unwrap();
+    let (_db, b) = open_store();
+    b.apply_remote_config(initial.config_json, epoch(&b))
+        .unwrap();
+    b.set_current_book("A different book".into(), at("2026-07-04", 12, 0))
+        .unwrap();
+
+    let context = "account:42";
+    let prepared = a.prepare_sync(context.into(), 2).unwrap();
+    assert_eq!(prepared.local_context.context, context);
+    assert_eq!(prepared.events, initial.events[..2]);
+    let config = b.prepare_sync(context.into(), 0).unwrap();
+    let result = a
+        .apply_sync_response(
+            prepared.local_context,
+            SyncResponseChanges {
+                acked_uuids: prepared.events.iter().map(|e| e.uuid.clone()).collect(),
+                config_json: config.config_json,
+                winner_challenge_id: None,
+                events: vec![],
+                new_last_server_seq: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    assert_eq!(result.inserted, 0);
+    assert_eq!(book(&a), "A different book");
+    let next = a.prepare_sync(context.into(), 10_000).unwrap();
+    assert_eq!(next.events, initial.events[2..]);
+    assert_eq!(next.last_server_seq, 2);
+    let other = a.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert_eq!(other.events, initial.events);
+    assert_eq!(other.last_server_seq, 0);
+}
+
+#[test]
+fn an_older_sync_response_cannot_rewind_the_pull_cursor() {
+    let (_dir, store) = open_store();
+    let prepared = store.prepare_sync(CTX.into(), 10_000).unwrap();
+    let newer = SyncResponseChanges {
+        acked_uuids: vec![],
+        config_json: prepared.config_json,
+        winner_challenge_id: None,
+        events: vec![],
+        new_last_server_seq: 9,
+    };
+    let older = SyncResponseChanges {
+        new_last_server_seq: 3,
+        ..newer.clone()
+    };
+
+    store
+        .apply_sync_response(prepared.local_context.clone(), newer)
+        .unwrap();
+    store
+        .apply_sync_response(prepared.local_context, older)
+        .unwrap();
+    assert_eq!(
+        store
+            .prepare_sync(CTX.into(), 10_000)
+            .unwrap()
+            .last_server_seq,
+        9
+    );
+}
+
+#[test]
+fn sync_response_rolls_back_and_can_be_retried_after_a_write_failure() {
+    let day = "2026-07-04";
+    let now = at(day, 22, 0);
+    let (dir, a) = store_a();
+    let local_event = a.log_water(300, at(day, 8, 0), None).unwrap();
+    let before = a.prepare_sync(CTX.into(), 10_000).unwrap();
+
+    let (_db, b) = open_store();
+    b.apply_remote_config(before.config_json.clone(), epoch(&b))
+        .unwrap();
+    b.set_current_book("A different book".into(), at(day, 12, 0))
+        .unwrap();
+    b.log_water(500, at(day, 9, 0), None).unwrap();
+    let remote = b.prepare_sync(CTX.into(), 10_000).unwrap();
+    let response = SyncResponseChanges {
+        acked_uuids: vec![local_event.event_uuid],
+        config_json: remote.config_json,
+        winner_challenge_id: None,
+        events: remote.events,
+        new_last_server_seq: 12,
+    };
+
+    // Fail the final write after the ack, config merge and pulled insert.
+    let db = rusqlite::Connection::open(store_path(&dir)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_sync_cursor BEFORE UPDATE OF last_server_seq ON sync_state
+         BEGIN SELECT RAISE(ABORT, 'test sync write failure'); END;",
+    )
+    .unwrap();
+    let error = a
+        .apply_sync_response(before.local_context.clone(), response.clone())
+        .unwrap_err();
+    assert!(error.to_string().contains("test sync write failure"));
+    assert_eq!(a.prepare_sync(CTX.into(), 10_000).unwrap(), before);
+    assert_eq!(a.day_state(day.into(), now).unwrap().water_ml, 300);
+
+    db.execute_batch("DROP TRIGGER fail_sync_cursor").unwrap();
+    let result = a
+        .apply_sync_response(before.local_context, response)
+        .unwrap();
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    assert_eq!(result.inserted, 1);
+    assert_eq!(book(&a), "A different book");
+    assert_eq!(a.day_state(day.into(), now).unwrap().water_ml, 800);
+    let after = a.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert!(after.events.is_empty());
+    assert_eq!(after.last_server_seq, 12);
+}
+
+#[test]
+fn second_connection_reset_invalidates_ordinary_and_conflict_responses() {
+    let day = "2026-07-04";
+    let now = at(day, 22, 0);
+    let (dir, store) = store_a();
+    store.log_water(2_000, at(day, 8, 0), None).unwrap();
+    let before = store.prepare_sync(CTX.into(), 10_000).unwrap();
+    let winner_id = store.active_challenge().unwrap().unwrap().id;
+    let history = SyncResponseChanges {
+        acked_uuids: vec![],
+        config_json: before.config_json.clone(),
+        winner_challenge_id: None,
+        events: before.events.clone(),
+        new_last_server_seq: 1,
+    };
+    let conflict = SyncResponseChanges {
+        winner_challenge_id: Some(winner_id),
+        ..history.clone()
+    };
+    let other_connection = DromeStore::open(store_path(&dir)).unwrap();
+    other_connection.reset_all_data().unwrap();
+
+    let fresh = store.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert_ne!(fresh.device_id, before.device_id);
+    assert!(fresh.local_context.reset_epoch > before.local_context.reset_epoch);
+    assert_eq!(fresh.last_server_seq, 0);
+    for response in [history.clone(), conflict] {
+        let result = store
+            .apply_sync_response(before.local_context.clone(), response)
+            .unwrap();
+        assert_eq!(result.outcome, SyncOutcome::StaleReset);
+        assert_eq!(result.inserted, 0);
+        assert!(store.active_challenge().unwrap().is_none());
+        assert_eq!(store.prepare_sync(CTX.into(), 10_000).unwrap(), fresh);
+    }
+
+    let result = store
+        .apply_sync_response(fresh.local_context, history)
+        .unwrap();
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    assert_eq!(result.inserted, 1);
+    assert_eq!(store.day_state(day.into(), now).unwrap().water_ml, 2_000);
+    assert_eq!(
+        store
+            .prepare_sync(CTX.into(), 10_000)
+            .unwrap()
+            .last_server_seq,
+        1
+    );
 }
 
 /// Server-less one-way sync: push A's config + pending events into B, then
@@ -472,18 +699,11 @@ fn loser_adopts_winner_converges_and_archives_its_original() {
         .expect("w water");
     w.log_reading("Deep Work".into(), 20, at("2026-07-04", 20, 0), None)
         .expect("w read");
-    let winner_config = w.export_config_state().expect("w cfg");
-    let winner_events = w.pending_events(CTX.into(), 10_000).expect("w pending");
+    let winner = w.prepare_sync(CTX.into(), 10_000).expect("prepare winner");
 
     // Loser: a DIFFERENT challenge L created LATER (newer stamp) with its OWN
     // event. Keep the db path so we can prove the archived row survives.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir
-        .path()
-        .join("drome.sqlite")
-        .to_string_lossy()
-        .into_owned();
-    let l = DromeStore::open(path.clone()).expect("open loser");
+    let (dir, l) = open_store();
     l.create_challenge(challenge_cfg("2026-06-01", at("2026-07-04", 12, 0)))
         .expect("loser");
     let loser_id = l.active_challenge().unwrap().unwrap().id;
@@ -492,12 +712,26 @@ fn loser_adopts_winner_converges_and_archives_its_original() {
         .expect("l water");
     assert_ne!(winner_id, loser_id);
 
-    // Apply the sync response for a one-active-challenge conflict: force-adopt
-    // the winner (LWW alone cannot — the loser's stamp is newer), then apply the
-    // winner's pulled events.
-    l.adopt_active_challenge(winner_config, winner_id.clone())
-        .expect("adopt");
-    l.apply_remote_events(winner_events).expect("apply winner");
+    // The response acknowledges the loser's push and delivers the older
+    // winner's config and history together.
+    let prepared = l.prepare_sync(CTX.into(), 10_000).expect("prepare loser");
+    let result = l
+        .apply_sync_response(
+            prepared.local_context,
+            SyncResponseChanges {
+                acked_uuids: vec![loser_event.event_uuid.clone()],
+                config_json: winner.config_json,
+                winner_challenge_id: Some(winner_id.clone()),
+                events: winner.events,
+                new_last_server_seq: 3,
+            },
+        )
+        .expect("apply conflict response");
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    assert_eq!(result.inserted, 2);
+    let next = l.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert_eq!(next.last_server_seq, 3);
+    assert!(next.events.is_empty());
 
     // Converged: same active challenge, and every projection matches the winner
     // — the loser's own 999 ml is NOT mixed into the winner's day (projections
@@ -523,7 +757,7 @@ fn loser_adopts_winner_converges_and_archives_its_original() {
 
     // Archived, NOT deleted: the loser's original challenge row still exists
     // (active = 0) and its own event stays owned by it (not orphaned/leaked).
-    let raw = rusqlite::Connection::open(&path).expect("reopen loser db");
+    let raw = rusqlite::Connection::open(store_path(&dir)).expect("reopen loser db");
     let still_active: i64 = raw
         .query_row(
             "SELECT active FROM challenge WHERE id = ?1",

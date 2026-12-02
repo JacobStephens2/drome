@@ -14,7 +14,8 @@ use common::{
     AUDIENCE, ISSUER,
 };
 use drome_core::{
-    BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, WireEvent, JOB_EXTRA_ID,
+    BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, SyncOutcome,
+    SyncResponseChanges, WireEvent, JOB_EXTRA_ID,
 };
 use drome_server::Clock;
 use serde_json::{json, Value};
@@ -102,54 +103,34 @@ fn log_mixed_day(store: &DromeStore) {
 }
 
 /// One full sync round-trip for a client store against the server, returning
-/// the parsed response (so tests can inspect conflicts etc.). Mirrors what the
-/// iOS SyncEngine will do: gather pending + config, POST, apply the response.
+/// the parsed response so tests can inspect wire fields and conflicts.
 async fn sync(app: &axum::Router, token: &str, store: &DromeStore) -> Value {
-    // Capture the reset epoch at the START of the round-trip (as the iOS
-    // SyncEngine will): every tail write below carries it, so a local "Start
-    // over" mid-round-trip makes those writes no-op instead of resurrecting
-    // pre-reset sync state (docs/PHASE2.md, sync/reset epoch invariant).
-    let reset_epoch = store.current_reset_epoch().expect("reset epoch");
-    let device_id = store.device_id().expect("device id");
-    let last = store.last_server_seq(CTX.into()).expect("last seq");
-    let pending = store.pending_events(CTX.into(), 10_000).expect("pending");
-    let config: Value =
-        serde_json::from_str(&store.export_config_state().expect("config")).expect("config json");
-
+    let prepared = store
+        .prepare_sync(CTX.into(), 10_000)
+        .expect("prepare sync");
+    let config: Value = serde_json::from_str(&prepared.config_json).expect("config json");
     let body = json!({
-        "device_id": device_id,
-        "last_server_seq": last,
-        "events": serde_json::to_value(&pending).expect("events json"),
+        "device_id": prepared.device_id,
+        "last_server_seq": prepared.last_server_seq,
+        "events": prepared.events,
         "config": config,
     });
     let (status, resp) = json_request(app, "POST", "/v1/sync", Some(token), body).await;
     assert_eq!(status, StatusCode::OK, "sync failed: {resp}");
 
-    // Apply the response exactly as a client would: ack pushed, adopt config,
-    // apply pulled events + advance the cursor atomically.
-    let acked: Vec<String> = serde_json::from_value(resp["acked_uuids"].clone()).expect("acked");
-    store
-        .ack_pushed(CTX.into(), acked, reset_epoch)
-        .expect("ack");
-    // On a one-active-challenge conflict the server's winner is authoritative:
-    // force-adopt it (LWW cannot, when the loser's local stamp is newer).
-    // Otherwise merge config by LWW.
-    let config_json = resp["config"].to_string();
-    if let Some(winner) = resp["active_challenge_conflict"]["winner_challenge_id"].as_str() {
-        store
-            .adopt_active_challenge(config_json, winner.to_owned())
-            .expect("adopt winner");
-    } else {
-        store
-            .apply_remote_config(config_json, reset_epoch)
-            .expect("apply config");
-    }
-    let events: Vec<WireEvent> =
-        serde_json::from_value(resp["events"].clone()).expect("pulled events");
-    let new_last = resp["new_last_server_seq"].as_i64().expect("new seq");
-    store
-        .apply_pull_batch(CTX.into(), events, new_last, reset_epoch)
-        .expect("apply pull batch");
+    let changes = SyncResponseChanges {
+        acked_uuids: serde_json::from_value(resp["acked_uuids"].clone()).expect("acked"),
+        config_json: resp["config"].to_string(),
+        winner_challenge_id: resp["active_challenge_conflict"]["winner_challenge_id"]
+            .as_str()
+            .map(str::to_owned),
+        events: serde_json::from_value(resp["events"].clone()).expect("pulled events"),
+        new_last_server_seq: resp["new_last_server_seq"].as_i64().expect("new seq"),
+    };
+    let result = store
+        .apply_sync_response(prepared.local_context, changes)
+        .expect("apply sync response");
+    assert_eq!(result.outcome, SyncOutcome::Applied);
     resp
 }
 

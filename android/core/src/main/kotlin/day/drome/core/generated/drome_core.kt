@@ -687,6 +687,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_apply_remote_events(
     ): Int
+    external fun uniffi_drome_core_checksum_method_dromestore_apply_sync_response(
+    ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_backfill_days(
     ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_calendar(
@@ -736,6 +738,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_drome_core_checksum_method_dromestore_log_workout(
     ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_pending_events(
+    ): Int
+    external fun uniffi_drome_core_checksum_method_dromestore_prepare_sync(
     ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_reset_all_data(
     ): Int
@@ -809,6 +813,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_drome_core_fn_method_dromestore_apply_remote_events(`ptr`: Long,`events`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
+    external fun uniffi_drome_core_fn_method_dromestore_apply_sync_response(`ptr`: Long,`localContext`: RustBuffer.ByValue,`response`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_drome_core_fn_method_dromestore_backfill_days(`ptr`: Long,`days`: RustBuffer.ByValue,`now`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_drome_core_fn_method_dromestore_calendar(`ptr`: Long,`fromDate`: RustBuffer.ByValue,`toDate`: RustBuffer.ByValue,`now`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -858,6 +864,8 @@ internal object UniffiLib {
     external fun uniffi_drome_core_fn_method_dromestore_log_workout(`ptr`: Long,`durationMin`: Int,`outdoor`: Byte,`note`: RustBuffer.ByValue,`startedAt`: RustBuffer.ByValue,`now`: RustBuffer.ByValue,`effectiveDate`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_drome_core_fn_method_dromestore_pending_events(`ptr`: Long,`context`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_drome_core_fn_method_dromestore_prepare_sync(`ptr`: Long,`context`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_drome_core_fn_method_dromestore_reset_all_data(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1030,6 +1038,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_drome_core_checksum_method_dromestore_apply_remote_events() != 27145) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_drome_core_checksum_method_dromestore_apply_sync_response() != 61012) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_drome_core_checksum_method_dromestore_backfill_days() != 23733) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1103,6 +1114,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_drome_core_checksum_method_dromestore_pending_events() != 40141) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_drome_core_checksum_method_dromestore_prepare_sync() != 36460) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_drome_core_checksum_method_dromestore_reset_all_data() != 64623) {
@@ -1686,6 +1700,13 @@ public interface DromeStoreInterface {
     fun `applyRemoteEvents`(`events`: List<WireEvent>): kotlin.UInt
     
     /**
+     * Apply the response using the local context returned by `prepare_sync`.
+     * A reset invalidates the response. All writes commit together so an
+     * error leaves the response safe to retry with the same context.
+     */
+    fun `applySyncResponse`(`localContext`: SyncContext, `response`: SyncResponseChanges): PullResult
+    
+    /**
      * Inserts one `day_backfilled` event per day, all in a single transaction.
      */
     fun `backfillDays`(`days`: List<BackfilledDay>, `now`: LocalInstant)
@@ -1789,6 +1810,13 @@ public interface DromeStoreInterface {
      * `photo_ref` stripped at this boundary (the local rows keep theirs).
      */
     fun `pendingEvents`(`context`: kotlin.String, `limit`: kotlin.UInt): List<WireEvent>
+    
+    /**
+     * Prepare the request fields and local context from one SQLite snapshot.
+     * The event batch is capped at `limit`. The transaction can mint this
+     * store's device ID on first use. Only `local_context` stays on-device.
+     */
+    fun `prepareSync`(`context`: kotlin.String, `limit`: kotlin.UInt): PreparedSync
     
     /**
      * Wipes EVERYTHING — challenge, events, container presets, extra defs —
@@ -2184,6 +2212,27 @@ open class DromeStore: Disposable, AutoCloseable, DromeStoreInterface
         it,
         
         FfiConverterSequenceTypeWireEvent.lower(`events`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Apply the response using the local context returned by `prepare_sync`.
+     * A reset invalidates the response. All writes commit together so an
+     * error leaves the response safe to retry with the same context.
+     */
+    @Throws(DromeException::class)override fun `applySyncResponse`(`localContext`: SyncContext, `response`: SyncResponseChanges): PullResult {
+            return FfiConverterTypePullResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(DromeException) { _status ->
+    UniffiLib.uniffi_drome_core_fn_method_dromestore_apply_sync_response(
+        it,
+        
+        FfiConverterTypeSyncContext.lower(`localContext`),
+        FfiConverterTypeSyncResponseChanges.lower(`response`),_status)
 }
     }
     )
@@ -2630,6 +2679,27 @@ open class DromeStore: Disposable, AutoCloseable, DromeStoreInterface
     callWithHandle {
     uniffiRustCallWithError(DromeException) { _status ->
     UniffiLib.uniffi_drome_core_fn_method_dromestore_pending_events(
+        it,
+        
+        FfiConverterString.lower(`context`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Prepare the request fields and local context from one SQLite snapshot.
+     * The event batch is capped at `limit`. The transaction can mint this
+     * store's device ID on first use. Only `local_context` stays on-device.
+     */
+    @Throws(DromeException::class)override fun `prepareSync`(`context`: kotlin.String, `limit`: kotlin.UInt): PreparedSync {
+            return FfiConverterTypePreparedSync.lift(
+    callWithHandle {
+    uniffiRustCallWithError(DromeException) { _status ->
+    UniffiLib.uniffi_drome_core_fn_method_dromestore_prepare_sync(
         it,
         
         FfiConverterString.lower(`context`),
@@ -3851,9 +3921,65 @@ public object FfiConverterTypeNewChallenge: FfiConverterRustBuffer<NewChallenge>
 
 
 /**
- * The result of `apply_pull_batch`: whether the batch applied and, when it
- * did, how many events were newly inserted (0 on `StaleReset`, and also 0
- * when every pulled event was already present by uuid).
+ * A consistent snapshot of the request fields and their local context.
+ */
+data class PreparedSync (
+    var `localContext`: SyncContext
+    , 
+    var `deviceId`: kotlin.String
+    , 
+    var `events`: List<WireEvent>
+    , 
+    var `lastServerSeq`: kotlin.Long
+    , 
+    var `configJson`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePreparedSync: FfiConverterRustBuffer<PreparedSync> {
+    override fun read(buf: ByteBuffer): PreparedSync {
+        return PreparedSync(
+            FfiConverterTypeSyncContext.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeWireEvent.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PreparedSync) = (
+            FfiConverterTypeSyncContext.allocationSize(value.`localContext`) +
+            FfiConverterString.allocationSize(value.`deviceId`) +
+            FfiConverterSequenceTypeWireEvent.allocationSize(value.`events`) +
+            FfiConverterLong.allocationSize(value.`lastServerSeq`) +
+            FfiConverterString.allocationSize(value.`configJson`)
+    )
+
+    override fun write(value: PreparedSync, buf: ByteBuffer) {
+            FfiConverterTypeSyncContext.write(value.`localContext`, buf)
+            FfiConverterString.write(value.`deviceId`, buf)
+            FfiConverterSequenceTypeWireEvent.write(value.`events`, buf)
+            FfiConverterLong.write(value.`lastServerSeq`, buf)
+            FfiConverterString.write(value.`configJson`, buf)
+    }
+}
+
+
+
+/**
+ * The result of `apply_sync_response` or `apply_pull_batch`: whether the
+ * response applied and how many pulled events were newly inserted (0 on
+ * `StaleReset` or when every pulled event was already present by UUID).
  */
 data class PullResult (
     var `outcome`: SyncOutcome
@@ -4110,6 +4236,105 @@ public object FfiConverterTypeShareCardWorkout: FfiConverterRustBuffer<ShareCard
     override fun write(value: ShareCardWorkout, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`durationMin`, buf)
             FfiConverterBoolean.write(value.`outdoor`, buf)
+    }
+}
+
+
+
+/**
+ * Local account context and reset generation captured by `prepare_sync`.
+ * The client passes this back to `apply_sync_response` after the request.
+ */
+data class SyncContext (
+    var `context`: kotlin.String
+    , 
+    var `resetEpoch`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSyncContext: FfiConverterRustBuffer<SyncContext> {
+    override fun read(buf: ByteBuffer): SyncContext {
+        return SyncContext(
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SyncContext) = (
+            FfiConverterString.allocationSize(value.`context`) +
+            FfiConverterLong.allocationSize(value.`resetEpoch`)
+    )
+
+    override fun write(value: SyncContext, buf: ByteBuffer) {
+            FfiConverterString.write(value.`context`, buf)
+            FfiConverterLong.write(value.`resetEpoch`, buf)
+    }
+}
+
+
+
+/**
+ * The data the store persists from a successful sync response. The optional
+ * winner ID comes from the server's `active_challenge_conflict` field.
+ */
+data class SyncResponseChanges (
+    var `ackedUuids`: List<kotlin.String>
+    , 
+    var `configJson`: kotlin.String
+    , 
+    var `winnerChallengeId`: kotlin.String?
+    , 
+    var `events`: List<WireEvent>
+    , 
+    var `newLastServerSeq`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSyncResponseChanges: FfiConverterRustBuffer<SyncResponseChanges> {
+    override fun read(buf: ByteBuffer): SyncResponseChanges {
+        return SyncResponseChanges(
+            FfiConverterSequenceString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeWireEvent.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SyncResponseChanges) = (
+            FfiConverterSequenceString.allocationSize(value.`ackedUuids`) +
+            FfiConverterString.allocationSize(value.`configJson`) +
+            FfiConverterOptionalString.allocationSize(value.`winnerChallengeId`) +
+            FfiConverterSequenceTypeWireEvent.allocationSize(value.`events`) +
+            FfiConverterLong.allocationSize(value.`newLastServerSeq`)
+    )
+
+    override fun write(value: SyncResponseChanges, buf: ByteBuffer) {
+            FfiConverterSequenceString.write(value.`ackedUuids`, buf)
+            FfiConverterString.write(value.`configJson`, buf)
+            FfiConverterOptionalString.write(value.`winnerChallengeId`, buf)
+            FfiConverterSequenceTypeWireEvent.write(value.`events`, buf)
+            FfiConverterLong.write(value.`newLastServerSeq`, buf)
     }
 }
 
