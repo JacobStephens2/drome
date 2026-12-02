@@ -1011,10 +1011,10 @@ impl DromeStore {
                 continue;
             }
             match &kind {
-                RevocableTask::Extra { id } => {
-                    if &e.payload_as::<events::ExtraDonePayload>()?.extra_id != id {
-                        continue;
-                    }
+                RevocableTask::Extra { id }
+                    if &e.payload_as::<events::ExtraDonePayload>()?.extra_id != id =>
+                {
+                    continue;
                 }
                 RevocableTask::Photo => {
                     if let Some(r) = e.payload_as::<events::PhotoDonePayload>()?.photo_ref {
@@ -1541,7 +1541,7 @@ impl DromeStore {
         let config: sync::ConfigBlock = serde_json::from_str(&response.config_json)?;
         sync::ack_pushed(&tx, context, &response.acked_uuids)?;
         if let Some(winner_id) = &response.winner_challenge_id {
-            sync::adopt_active_challenge(&tx, &config, winner_id)?;
+            sync::apply_sync_conflict(&tx, &config, winner_id)?;
         } else {
             sync::apply_remote_config_block(&tx, &config)?;
         }

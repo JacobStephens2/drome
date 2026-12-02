@@ -491,6 +491,20 @@ pub(crate) fn apply_remote_config_block(conn: &Connection, block: &ConfigBlock) 
     Ok(())
 }
 
+/// Force a transition to the server's winner. Once it is active, merge its
+/// slots by LWW so a delayed or replayed conflict preserves newer edits.
+pub(crate) fn apply_sync_conflict(
+    conn: &Connection,
+    block: &ConfigBlock,
+    winner_id: &str,
+) -> Result<()> {
+    if crate::api::load_active_challenge(conn)?.is_some_and(|active| active.id == winner_id) {
+        apply_winner_slots(conn, block, winner_id, false)
+    } else {
+        adopt_active_challenge(conn, block, winner_id)
+    }
+}
+
 /// Force-adopt the server-declared winner of a one-active-challenge conflict
 /// (docs/PHASE2.md: "the first synced active challenge wins; a device pushing a
 /// different active challenge ... pulls the winner"). The config LWW merge in
@@ -506,24 +520,7 @@ pub(crate) fn adopt_active_challenge(
     winner_id: &str,
 ) -> Result<()> {
     validate_wire_id(winner_id, "winner challenge id")?;
-    // Force-apply the winner's slots (bypassing LWW). The challenge slot lands
-    // first (active = 1), archiving any other local challenge; presets/extras
-    // then adopt the winner's authoritative config for the same challenge.
-    if let Some(slot) = &block.challenge {
-        if slot.challenge.id == winner_id {
-            apply_challenge_slot_inner(conn, slot, true)?;
-        }
-    }
-    if let Some(slot) = &block.presets {
-        if slot.challenge_id == winner_id {
-            apply_presets_slot_inner(conn, slot, true)?;
-        }
-    }
-    if let Some(slot) = &block.extras {
-        if slot.challenge_id == winner_id {
-            apply_extras_slot_inner(conn, slot, true)?;
-        }
-    }
+    apply_winner_slots(conn, block, winner_id, true)?;
     // Belt-and-suspenders: only once the winner row is actually present locally,
     // make it the sole active challenge (covers a response that named a winner
     // this store already holds but did not re-send the challenge slot). Guarded
@@ -537,6 +534,37 @@ pub(crate) fn adopt_active_challenge(
             "UPDATE challenge SET active = 1 WHERE id = ?1",
             params![winner_id],
         )?;
+    }
+    Ok(())
+}
+
+fn apply_winner_slots(
+    conn: &Connection,
+    block: &ConfigBlock,
+    winner_id: &str,
+    force: bool,
+) -> Result<()> {
+    // Apply challenge settings first so the other slots can reference it.
+    if let Some(slot) = block
+        .challenge
+        .as_ref()
+        .filter(|slot| slot.challenge.id == winner_id)
+    {
+        apply_challenge_slot_inner(conn, slot, force)?;
+    }
+    if let Some(slot) = block
+        .presets
+        .as_ref()
+        .filter(|slot| slot.challenge_id == winner_id)
+    {
+        apply_presets_slot_inner(conn, slot, force)?;
+    }
+    if let Some(slot) = block
+        .extras
+        .as_ref()
+        .filter(|slot| slot.challenge_id == winner_id)
+    {
+        apply_extras_slot_inner(conn, slot, force)?;
     }
     Ok(())
 }

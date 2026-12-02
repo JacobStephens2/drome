@@ -38,10 +38,8 @@ projections never sync, they recompute.
   *other* devices, **scoped to the account's one active challenge** (archived-loser
   events never propagate — see below). The client skips UUIDs it already has.
   A device that ran a local "Start over" (`reset_all_data`) re-mints its device
-  id, so on its next sync the server no
-  longer treats that account's server-held events as this device's self-echoes and
-  returns them — the reset device recovers its full history (uuid dedup keeps the
-  re-pull idempotent, so a steady-state sync neither loops nor duplicates).
+  ID. On its next sync the server sees the previous device ID as a different
+  device and returns its server-held history. UUID dedup keeps this pull idempotent.
 - **Client transaction**. `prepare_sync` reads the device ID, capped push
   events, pull cursor, and config from one SQLite snapshot. The account context
   and `reset_epoch` travel in a local record that the client passes back to
@@ -66,10 +64,10 @@ projections never sync, they recompute.
   client passes the winner ID to `apply_sync_response`, which archives the local
   loser and adopts the winner **regardless of the config LWW stamp**. This lets a
   device whose own challenge was created later converge on the server's winner.
-  Loser events stay owned by the archived challenge id. Projections read only
-  the *active* challenge's events, so they are
-  never mixed into the winner's day/summary, and the server's active-challenge-scoped
-  pull never propagates them to other devices. The client surfaces this honestly
+  Once the winner is active, its slots merge by LWW so a delayed conflict
+  response preserves newer edits.
+  Loser events stay owned by the archived challenge ID. Projections and server
+  pulls use the active challenge's events. The client surfaces this honestly
   ("This phone's challenge was archived — your account already has one").
 - **Photos never sync in Phase 2**: the `photo_done` event syncs WITHOUT `photo_ref`
   (stripped client-side before push; refs are meaningless off-device). Opt-in encrypted

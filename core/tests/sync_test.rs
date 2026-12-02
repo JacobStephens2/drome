@@ -715,17 +715,15 @@ fn loser_adopts_winner_converges_and_archives_its_original() {
     // The response acknowledges the loser's push and delivers the older
     // winner's config and history together.
     let prepared = l.prepare_sync(CTX.into(), 10_000).expect("prepare loser");
+    let response = SyncResponseChanges {
+        acked_uuids: vec![loser_event.event_uuid.clone()],
+        config_json: winner.config_json,
+        winner_challenge_id: Some(winner_id.clone()),
+        events: winner.events,
+        new_last_server_seq: 3,
+    };
     let result = l
-        .apply_sync_response(
-            prepared.local_context,
-            SyncResponseChanges {
-                acked_uuids: vec![loser_event.event_uuid.clone()],
-                config_json: winner.config_json,
-                winner_challenge_id: Some(winner_id.clone()),
-                events: winner.events,
-                new_last_server_seq: 3,
-            },
-        )
+        .apply_sync_response(prepared.local_context.clone(), response.clone())
         .expect("apply conflict response");
     assert_eq!(result.outcome, SyncOutcome::Applied);
     assert_eq!(result.inserted, 2);
@@ -777,6 +775,14 @@ fn loser_adopts_winner_converges_and_archives_its_original() {
         owned, 1,
         "loser event stays owned by its archived challenge"
     );
+    l.set_current_book("Newer book".into(), at("2026-07-04", 13, 0))
+        .unwrap();
+    let replayed = l
+        .apply_sync_response(prepared.local_context, response)
+        .unwrap();
+    assert_eq!(replayed.outcome, SyncOutcome::Applied);
+    assert_eq!(replayed.inserted, 0);
+    assert_eq!(book(&l), "Newer book");
 }
 
 /// Builds store A with a challenge and a fully-logged day, then snapshots the
@@ -1007,4 +1013,45 @@ fn book(store: &DromeStore) -> String {
         .expect("challenge")
         .current_book
         .unwrap_or_default()
+}
+
+#[test]
+fn delayed_conflict_response_preserves_newer_winner_config() {
+    let day = "2026-07-04";
+    let (_winner_dir, winner) = store_a();
+    let (_loser_dir, loser) = store_a();
+    let winner_id = winner.active_challenge().unwrap().unwrap().id;
+    winner.log_water(300, at(day, 10, 0), None).unwrap();
+    let first_request = loser.prepare_sync(CTX.into(), 10).unwrap();
+    let old_winner = winner.prepare_sync(CTX.into(), 10).unwrap();
+    let old_response = SyncResponseChanges {
+        acked_uuids: vec![],
+        config_json: old_winner.config_json,
+        winner_challenge_id: Some(winner_id.clone()),
+        events: old_winner.events,
+        new_last_server_seq: 1,
+    };
+
+    let second_request = loser.prepare_sync(CTX.into(), 10).unwrap();
+    winner
+        .set_current_book("The newer book".into(), at(day, 11, 0))
+        .unwrap();
+    winner.log_water(500, at(day, 11, 1), None).unwrap();
+    let new_winner = winner.prepare_sync(CTX.into(), 10).unwrap();
+    let new_response = SyncResponseChanges {
+        acked_uuids: vec![],
+        config_json: new_winner.config_json,
+        winner_challenge_id: Some(winner_id),
+        events: new_winner.events,
+        new_last_server_seq: 2,
+    };
+
+    loser
+        .apply_sync_response(second_request.local_context, new_response)
+        .unwrap();
+    assert_eq!(book(&loser), "The newer book");
+    loser
+        .apply_sync_response(first_request.local_context, old_response)
+        .unwrap();
+    assert_eq!(book(&loser), "The newer book");
 }
