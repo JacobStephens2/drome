@@ -47,9 +47,6 @@ permissions:
   contents: read
   packages: write
 
-# IMAGE is computed per-job (GHCR requires a lowercase repository name, but
-# github.repository_owner preserves case and Actions expressions have no lower()).
-
 jobs:
   test:
     # Gate the whole deploy on the same checks as server-ci (fmt/clippy/tests) so
@@ -75,6 +72,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+      - name: GHCR image contract
+        working-directory: ${{ github.workspace }}
+        run: bash tests/deploy/ghcr_image_test.sh
 
   build:
     needs: test
@@ -83,6 +83,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Keep this package path in sync with the host's deploy/drome-deploy.
       - name: Image name (GHCR requires lowercase)
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/drome-server" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
@@ -99,6 +100,9 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE }}:${{ github.sha }}
+          # Existing packages must grant this repository Actions access.
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
