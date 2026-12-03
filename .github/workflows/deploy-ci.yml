@@ -1,6 +1,6 @@
 name: deploy-ci
 
-# The server-deploy input gate and the IMAGE_TAG pin. No Rust toolchain.
+# The server-deploy inputs, SHA pin and GHCR image contract. No Rust toolchain.
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Accept deploy inputs
         run: node --test tests/deploy/accept-deploy-inputs.test.js tests/deploy/server-deploy-workflow.test.js
-      - name: IMAGE_TAG pin
+      - name: Deploy SHA pin
         run: bash tests/deploy/deploy_test.sh
       - name: GHCR image contract
         run: bash tests/deploy/ghcr_image_test.sh

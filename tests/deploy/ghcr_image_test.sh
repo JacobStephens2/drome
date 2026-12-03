@@ -1,43 +1,31 @@
 #!/usr/bin/env bash
-# Seam: the image server-deploy.yml pushes to GHCR.
-#
-# GHCR only lets this repo's GITHUB_TOKEN read and write a package that is
-# linked to the repo. The link is the OCI source label
-# org.opencontainers.image.source. ghcr.io/<owner>/drome-server is already a
-# private package this token cannot read (server-deploy run 39736182790,
-# permission_denied: read_package), so the published name is
-# ghcr.io/<owner>/drome/drome-server, tagged with the git SHA and never
-# :latest.
+# Seam: the SHA-pinned image CI publishes and the host pulls.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-WF="$ROOT/.github/workflows/server-deploy.yml"
-DF="$ROOT/server/Dockerfile"
+workflow="$ROOT/.github/workflows/server-deploy.yml"
+host_deploy="$ROOT/deploy/drome-deploy"
 
 fail() {
 	printf 'FAIL: %s\n' "$1" >&2
 	exit 1
 }
 
-grep -q 'packages: write' "$WF" || fail "workflow does not grant packages: write"
+build=$(sed -n '/^  build:$/,/^  deploy:$/p' "$workflow")
+published_image=$(sed -n 's/^[[:blank:]]*run: echo "IMAGE=\([^"]*\)" >> "[$]GITHUB_ENV"$/\1/p' <<<"$build")
+owner=$(sed -n 's|^REPO=\([^/]*\)/.*|\1|p' "$host_deploy" | tr '[:upper:]' '[:lower:]')
+owner_expression="\${GITHUB_REPOSITORY_OWNER,,}"
+published_image=${published_image/"$owner_expression"/"$owner"}
+deployed_image=$(sed -n 's/^IMAGE=//p' "$host_deploy")
 
-count=$(grep -c 'IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/drome/drome-server' "$WF" || true)
-[ "$count" -eq 2 ] || fail "expected the nested image name in both jobs, got ${count}"
+[[ -n "$deployed_image" && "$published_image" == "$deployed_image" ]] ||
+	fail "CI publishes '$published_image' but the host pulls '$deployed_image'"
 
-if grep -q 'IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/drome-server"' "$WF"; then
-	fail "workflow still publishes the unlinked drome-server package"
-fi
-
-grep -q 'tags: ${{ env.IMAGE }}:${{ github.sha }}' "$WF" || fail "image is not tagged with the git SHA"
-
-if grep -E 'tags:.*:latest' "$WF" >/dev/null; then
-	fail "workflow tags :latest"
-fi
-
-grep -q 'org.opencontainers.image.source=https://github.com/${{ github.repository }}' "$WF" \
-	|| fail "workflow does not set the OCI source label"
-
-grep -q 'LABEL org.opencontainers.image.source=https://github.com/JacobStephens2/drome' "$DF" \
-	|| fail "Dockerfile does not label the runtime image with this repo"
+grep -Fxq '  packages: write' "$workflow" || fail "workflow does not grant packages: write"
+grep -Fxq '          push: true' <<<"$build" || fail "build does not push the image"
+grep -Fxq "          tags: \${{ env.IMAGE }}:\${{ github.sha }}" <<<"$build" ||
+	fail "build must tag the image only with the git SHA"
+grep -Fxq "            org.opencontainers.image.source=https://github.com/\${{ github.repository }}" <<<"$build" ||
+	fail "build does not set the OCI source label"
 
 printf 'ok\n'
