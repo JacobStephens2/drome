@@ -86,7 +86,7 @@ interface DromeActions {
     fun resetAllData(): Any? = null
 }
 
-class AppViewModel(
+class AppViewModel @JvmOverloads constructor(
     application: Application,
     private val core: DromeCoreClient = DromeCoreProvider.get(application),
 ) : AndroidViewModel(application), DromeActions {

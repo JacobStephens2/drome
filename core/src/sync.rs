@@ -24,13 +24,13 @@ use crate::time::{self, LocalInstant};
 pub const SLOT_CHALLENGE: &str = "challenge";
 pub const SLOT_PRESETS: &str = "presets";
 pub const SLOT_EXTRAS: &str = "extras";
+// A local metadata row that identifies the active challenge received via sync.
+// An unstamped slot for that challenge is waiting for its first real value.
+const REMOTE_CHALLENGE: &str = "remote_challenge";
 
-/// Whether a cursor-or-state-mutating sync write took effect, or was dropped
-/// because a `reset_all_data` ran since the round-trip captured its reset
-/// epoch (docs/PHASE2.md, sync/reset epoch invariant). A `StaleReset` is NOT
-/// an error — it is the honest signal that this in-flight round-trip was
-/// invalidated by a local "Start over"; the caller discards its results and
-/// starts a fresh sync, which begins at cursor 0 and recovers full history.
+/// Whether a response applied or a local "Start over" invalidated it.
+/// On `StaleReset`, the caller discards the response and prepares a fresh
+/// sync starting at cursor 0 to recover history (docs/PHASE2.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, Serialize, Deserialize)]
 pub enum SyncOutcome {
     /// Epochs matched: the write applied normally.
@@ -39,13 +39,42 @@ pub enum SyncOutcome {
     StaleReset,
 }
 
-/// The result of `apply_pull_batch`: whether the batch applied and, when it
-/// did, how many events were newly inserted (0 on `StaleReset`, and also 0
-/// when every pulled event was already present by uuid).
+/// The result of `apply_sync_response`: whether the response applied
+/// and how many pulled events were newly inserted (0 on
+/// `StaleReset` or when every pulled event was already present by UUID).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record, Serialize, Deserialize)]
 pub struct PullResult {
     pub outcome: SyncOutcome,
     pub inserted: u32,
+}
+
+/// Local account context and reset generation captured by `prepare_sync`.
+/// The client passes this back to `apply_sync_response` after the request.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncContext {
+    pub context: String,
+    pub reset_epoch: i64,
+}
+
+/// A consistent snapshot of the request fields and their local context.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PreparedSync {
+    pub local_context: SyncContext,
+    pub device_id: String,
+    pub events: Vec<WireEvent>,
+    pub last_server_seq: i64,
+    pub config_json: String,
+}
+
+/// The data the store persists from a successful sync response. The optional
+/// winner ID comes from the server's `active_challenge_conflict` field.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncResponseChanges {
+    pub acked_uuids: Vec<String>,
+    pub config_json: String,
+    pub winner_challenge_id: Option<String>,
+    pub events: Vec<WireEvent>,
+    pub new_last_server_seq: i64,
 }
 
 /// Sanity cap for wire identifiers (uuids, challenge ids, device ids).
@@ -96,8 +125,8 @@ pub struct ConfigExtrasSlot {
 
 /// The config block exchanged in a sync round-trip. Slots are independent:
 /// each merges last-writer-wins on `(updated_at_epoch, device_id)`.
-/// Crosses the FFI as a JSON string (`DromeStore::export_config_state` /
-/// `apply_remote_config`); the server parses the same struct via serde.
+/// Crosses the FFI as a JSON string. The server parses the same struct via
+/// serde.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigBlock {
     #[serde(default)]
@@ -162,7 +191,7 @@ pub fn validate_wire_event(e: &WireEvent) -> Result<()> {
 /// Validates a synced challenge config slot against the SAME bounds
 /// `create_challenge`/import enforce (start_date parses; length/cutoff/waking/
 /// goal in range). The client already runs this on apply
-/// (`apply_challenge_slot_inner`); the SERVER runs it on sync ingest too, so a
+/// (`apply_challenge_slot`); the SERVER runs it on sync ingest too, so a
 /// malformed challenge config can never be stored. This matters beyond storage
 /// hygiene: the group-presence projection reads the server's stored challenge
 /// config, and an unparseable `start_date` would fault `Projection::build`,
@@ -389,18 +418,30 @@ fn slot_meta(conn: &Connection, slot: &str) -> Result<Option<(i64, String)>> {
     .map_err(DromeError::from)
 }
 
-/// The local LWW stamp a remote slot competes against. A store with config
-/// but no stamp (created before sync existed) claims its challenge's
-/// `created_at` under this device's id, so genuine remote edits still win
-/// but an empty/older remote block can never clobber real local config.
-fn local_stamp(conn: &Connection, slot: &str) -> Result<Option<(i64, String)>> {
+/// Use a creation-time stamp for existing local config without stored stamps.
+/// Slots of a remotely activated challenge stay absent until received or edited.
+fn config_stamp(
+    conn: &Connection,
+    slot: &str,
+    challenge: &Challenge,
+) -> Result<Option<(i64, String)>> {
     if let Some(meta) = slot_meta(conn, slot)? {
         return Ok(Some(meta));
     }
-    match crate::api::load_active_challenge(conn)? {
-        Some(c) => Ok(Some((c.created_at.epoch_secs, ensure_device_id(conn)?))),
-        None => Ok(None),
+    if slot_meta(conn, REMOTE_CHALLENGE)?.is_some_and(|(_, id)| id == challenge.id) {
+        return Ok(None);
     }
+    Ok(Some((
+        challenge.created_at.epoch_secs,
+        ensure_device_id(conn)?,
+    )))
+}
+
+fn begin_remote_challenge_config(conn: &Connection, challenge_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM config_meta", [])?;
+    // Keep provenance in the existing metadata table. For this row the second
+    // column is unused and the third carries the challenge ID.
+    set_slot_meta(conn, REMOTE_CHALLENGE, 0, challenge_id)
 }
 
 /// This store's current config block with per-slot LWW stamps. Empty block
@@ -410,35 +451,34 @@ pub(crate) fn export_config_block(conn: &Connection) -> Result<ConfigBlock> {
     let Some(challenge) = crate::api::load_active_challenge(conn)? else {
         return Ok(ConfigBlock::default());
     };
-    let device_id = ensure_device_id(conn)?;
-    let fallback = (challenge.created_at.epoch_secs, device_id);
-    let stamp = |slot: &str| -> Result<(i64, String)> {
-        Ok(slot_meta(conn, slot)?.unwrap_or_else(|| fallback.clone()))
+    let presets = match config_stamp(conn, SLOT_PRESETS, &challenge)? {
+        Some((updated_at_epoch, device_id)) => Some(ConfigPresetsSlot {
+            updated_at_epoch,
+            device_id,
+            challenge_id: challenge.id.clone(),
+            presets: crate::api::load_presets(conn, &challenge.id)?,
+        }),
+        None => None,
     };
-    let (c_at, c_dev) = stamp(SLOT_CHALLENGE)?;
-    let (p_at, p_dev) = stamp(SLOT_PRESETS)?;
-    let (x_at, x_dev) = stamp(SLOT_EXTRAS)?;
-    let presets = crate::api::load_presets(conn, &challenge.id)?;
-    let extras = crate::api::load_extra_defs(conn, &challenge.id)?;
-    let challenge_id = challenge.id.clone();
+    let extras = match config_stamp(conn, SLOT_EXTRAS, &challenge)? {
+        Some((updated_at_epoch, device_id)) => Some(ConfigExtrasSlot {
+            updated_at_epoch,
+            device_id,
+            challenge_id: challenge.id.clone(),
+            extras: crate::api::load_extra_defs(conn, &challenge.id)?,
+        }),
+        None => None,
+    };
     Ok(ConfigBlock {
-        challenge: Some(ConfigChallengeSlot {
-            updated_at_epoch: c_at,
-            device_id: c_dev,
-            challenge,
-        }),
-        presets: Some(ConfigPresetsSlot {
-            updated_at_epoch: p_at,
-            device_id: p_dev,
-            challenge_id: challenge_id.clone(),
-            presets,
-        }),
-        extras: Some(ConfigExtrasSlot {
-            updated_at_epoch: x_at,
-            device_id: x_dev,
-            challenge_id,
-            extras,
-        }),
+        challenge: config_stamp(conn, SLOT_CHALLENGE, &challenge)?.map(
+            |(updated_at_epoch, device_id)| ConfigChallengeSlot {
+                updated_at_epoch,
+                device_id,
+                challenge,
+            },
+        ),
+        presets,
+        extras,
     })
 }
 
@@ -450,14 +490,25 @@ pub(crate) fn export_config_block(conn: &Connection) -> Result<ConfigBlock> {
 /// never seen are skipped (they retry on a later sync, after the challenge
 /// arrives). Caller must hold a write transaction.
 pub(crate) fn apply_remote_config_block(conn: &Connection, block: &ConfigBlock) -> Result<()> {
-    if let Some(slot) = &block.challenge {
-        apply_challenge_slot(conn, slot)?;
+    apply_config_slots(conn, block, ConfigMerge::AllSlots)
+}
+
+/// Force a transition to the server's winner. Once it is active, merge its
+/// slots by LWW so a delayed or replayed conflict preserves newer edits.
+pub(crate) fn apply_sync_conflict(
+    conn: &Connection,
+    block: &ConfigBlock,
+    winner_id: &str,
+) -> Result<()> {
+    if crate::api::load_active_challenge(conn)?.is_some_and(|active| active.id == winner_id) {
+        apply_config_slots(conn, block, ConfigMerge::ActiveWinner(winner_id))?;
+    } else {
+        adopt_active_challenge(conn, block, winner_id)?;
     }
-    if let Some(slot) = &block.presets {
-        apply_presets_slot(conn, slot)?;
-    }
-    if let Some(slot) = &block.extras {
-        apply_extras_slot(conn, slot)?;
+    if crate::api::load_active_challenge(conn)?.is_none_or(|active| active.id != winner_id) {
+        return Err(DromeError::InvalidArgument(format!(
+            "sync response could not activate winner challenge {winner_id}"
+        )));
     }
     Ok(())
 }
@@ -471,30 +522,10 @@ pub(crate) fn apply_remote_config_block(conn: &Connection, block: &ConfigBlock) 
 /// This entry point bypasses LWW for the winner's slots, adopting the winner
 /// named by the response's `active_challenge_conflict` regardless of stamp and
 /// archiving every other local challenge. Idempotent. Caller holds a write tx.
-pub(crate) fn adopt_active_challenge(
-    conn: &Connection,
-    block: &ConfigBlock,
-    winner_id: &str,
-) -> Result<()> {
+fn adopt_active_challenge(conn: &Connection, block: &ConfigBlock, winner_id: &str) -> Result<()> {
     validate_wire_id(winner_id, "winner challenge id")?;
-    // Force-apply the winner's slots (bypassing LWW). The challenge slot lands
-    // first (active = 1), archiving any other local challenge; presets/extras
-    // then adopt the winner's authoritative config for the same challenge.
-    if let Some(slot) = &block.challenge {
-        if slot.challenge.id == winner_id {
-            apply_challenge_slot_inner(conn, slot, true)?;
-        }
-    }
-    if let Some(slot) = &block.presets {
-        if slot.challenge_id == winner_id {
-            apply_presets_slot_inner(conn, slot, true)?;
-        }
-    }
-    if let Some(slot) = &block.extras {
-        if slot.challenge_id == winner_id {
-            apply_extras_slot_inner(conn, slot, true)?;
-        }
-    }
+    begin_remote_challenge_config(conn, winner_id)?;
+    apply_config_slots(conn, block, ConfigMerge::AdoptWinner(winner_id))?;
     // Belt-and-suspenders: only once the winner row is actually present locally,
     // make it the sole active challenge (covers a response that named a winner
     // this store already holds but did not re-send the challenge slot). Guarded
@@ -512,27 +543,64 @@ pub(crate) fn adopt_active_challenge(
     Ok(())
 }
 
+enum ConfigMerge<'a> {
+    AllSlots,
+    ActiveWinner(&'a str),
+    AdoptWinner(&'a str),
+}
+
+fn apply_config_slots(
+    conn: &Connection,
+    block: &ConfigBlock,
+    merge: ConfigMerge<'_>,
+) -> Result<()> {
+    let (winner_id, force) = match merge {
+        ConfigMerge::AllSlots => (None, false),
+        ConfigMerge::ActiveWinner(id) => (Some(id), false),
+        ConfigMerge::AdoptWinner(id) => (Some(id), true),
+    };
+    let accepts_challenge = |id: &str| winner_id.is_none_or(|winner| winner == id);
+    // Apply challenge settings first so the other slots can reference it.
+    if let Some(slot) = block
+        .challenge
+        .as_ref()
+        .filter(|slot| accepts_challenge(&slot.challenge.id))
+    {
+        apply_challenge_slot(conn, slot, force)?;
+    }
+    if let Some(slot) = block
+        .presets
+        .as_ref()
+        .filter(|slot| accepts_challenge(&slot.challenge_id))
+    {
+        apply_presets_slot(conn, slot, force)?;
+    }
+    if let Some(slot) = block
+        .extras
+        .as_ref()
+        .filter(|slot| accepts_challenge(&slot.challenge_id))
+    {
+        apply_extras_slot(conn, slot, force)?;
+    }
+    Ok(())
+}
+
 fn remote_wins(conn: &Connection, slot: &str, updated_at: i64, device_id: &str) -> Result<bool> {
-    let local = local_stamp(conn, slot)?;
+    let local = match crate::api::load_active_challenge(conn)? {
+        Some(challenge) => config_stamp(conn, slot, &challenge)?,
+        None => None,
+    };
     Ok(lww_wins(
         (updated_at, device_id),
         local.as_ref().map(|(t, d)| (*t, d.as_str())),
     ))
 }
 
-fn apply_challenge_slot(conn: &Connection, slot: &ConfigChallengeSlot) -> Result<()> {
-    apply_challenge_slot_inner(conn, slot, false)
-}
-
 /// `force = true` bypasses the LWW gate — used only when adopting the
 /// server-declared winner of a one-active-challenge conflict, whose stamp may
 /// be OLDER than the loser's local one (docs/PHASE2.md: the loser must pull the
 /// winner regardless).
-fn apply_challenge_slot_inner(
-    conn: &Connection,
-    slot: &ConfigChallengeSlot,
-    force: bool,
-) -> Result<()> {
+fn apply_challenge_slot(conn: &Connection, slot: &ConfigChallengeSlot, force: bool) -> Result<()> {
     validate_wire_id(&slot.device_id, "device id")?;
     if !force && !remote_wins(conn, SLOT_CHALLENGE, slot.updated_at_epoch, &slot.device_id)? {
         return Ok(());
@@ -548,6 +616,10 @@ fn apply_challenge_slot_inner(
         c.initial_water_goal_ml,
     )?;
     if c.active {
+        if !force && crate::api::load_active_challenge(conn)?.is_none_or(|active| active.id != c.id)
+        {
+            begin_remote_challenge_config(conn, &c.id)?;
+        }
         // One active challenge per store: adopting a remote active challenge
         // archives any other local one (its events stay in the log).
         conn.execute(
@@ -592,15 +664,7 @@ fn apply_challenge_slot_inner(
     set_slot_meta(conn, SLOT_CHALLENGE, slot.updated_at_epoch, &slot.device_id)
 }
 
-fn apply_presets_slot(conn: &Connection, slot: &ConfigPresetsSlot) -> Result<()> {
-    apply_presets_slot_inner(conn, slot, false)
-}
-
-fn apply_presets_slot_inner(
-    conn: &Connection,
-    slot: &ConfigPresetsSlot,
-    force: bool,
-) -> Result<()> {
+fn apply_presets_slot(conn: &Connection, slot: &ConfigPresetsSlot, force: bool) -> Result<()> {
     validate_wire_id(&slot.device_id, "device id")?;
     if !force && !remote_wins(conn, SLOT_PRESETS, slot.updated_at_epoch, &slot.device_id)? {
         return Ok(());
@@ -635,11 +699,7 @@ fn apply_presets_slot_inner(
     set_slot_meta(conn, SLOT_PRESETS, slot.updated_at_epoch, &slot.device_id)
 }
 
-fn apply_extras_slot(conn: &Connection, slot: &ConfigExtrasSlot) -> Result<()> {
-    apply_extras_slot_inner(conn, slot, false)
-}
-
-fn apply_extras_slot_inner(conn: &Connection, slot: &ConfigExtrasSlot, force: bool) -> Result<()> {
+fn apply_extras_slot(conn: &Connection, slot: &ConfigExtrasSlot, force: bool) -> Result<()> {
     validate_wire_id(&slot.device_id, "device id")?;
     if !force && !remote_wins(conn, SLOT_EXTRAS, slot.updated_at_epoch, &slot.device_id)? {
         return Ok(());
@@ -692,18 +752,25 @@ pub(crate) fn get_last_server_seq(conn: &Connection, context: &str) -> Result<i6
     Ok(read_state(conn, context)?.1)
 }
 
-pub(crate) fn set_last_server_seq(conn: &Connection, context: &str, seq: i64) -> Result<()> {
-    validate_context(context)?;
+/// Advance the cursor while holding the response's write transaction. A
+/// delayed response from the same reset epoch may carry an older cursor.
+pub(crate) fn advance_last_server_seq(conn: &Connection, context: &str, seq: i64) -> Result<()> {
+    validate_server_seq(seq)?;
+    let current = get_last_server_seq(conn, context)?;
+    ensure_state_row(conn, context)?;
+    conn.execute(
+        "UPDATE sync_state SET last_server_seq = ?1 WHERE context = ?2",
+        params![current.max(seq), context],
+    )?;
+    Ok(())
+}
+
+fn validate_server_seq(seq: i64) -> Result<()> {
     if seq < 0 {
         return Err(DromeError::InvalidArgument(
             "last_server_seq must be >= 0".into(),
         ));
     }
-    ensure_state_row(conn, context)?;
-    conn.execute(
-        "UPDATE sync_state SET last_server_seq = ?1 WHERE context = ?2",
-        params![seq, context],
-    )?;
     Ok(())
 }
 
@@ -732,13 +799,9 @@ fn ensure_state_row(conn: &Connection, context: &str) -> Result<()> {
 // Reset epoch (the sync/reset atomicity invariant — docs/PHASE2.md)
 // ---------------------------------------------------------------------------
 
-/// This store's current reset generation. A sync round-trip captures this at
-/// the start (via `DromeStore::current_reset_epoch`) and threads it back into
-/// its tail writes; those writes no-op when it no longer matches, because a
-/// `reset_all_data` bumped it mid-round-trip. Defaults to 0 for a store
-/// opened before this table existed (treated as never-reset). Caller reads
-/// under the same lock as the mutation it guards, so the check is atomic with
-/// the write (no reset can slip in between).
+/// This store's reset generation (0 until the first `reset_all_data`).
+/// `prepare_sync` captures it with the request snapshot. `apply_sync_response`
+/// checks it inside the transaction that would commit the response.
 pub(crate) fn current_reset_epoch(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT epoch FROM sync_epoch WHERE id = 1", [], |r| {
         r.get(0)
@@ -759,17 +822,4 @@ pub(crate) fn bump_reset_epoch(conn: &Connection) -> Result<()> {
         [],
     )?;
     Ok(())
-}
-
-/// The gate every stale-deliverable sync write shares: `Applied` when the
-/// captured epoch still matches this store's current reset generation,
-/// `StaleReset` when a reset has since moved it on. Evaluated inside the
-/// caller's write transaction so the decision and the write it guards commit
-/// together.
-pub(crate) fn reset_gate(conn: &Connection, expected_epoch: i64) -> Result<SyncOutcome> {
-    if current_reset_epoch(conn)? == expected_epoch {
-        Ok(SyncOutcome::Applied)
-    } else {
-        Ok(SyncOutcome::StaleReset)
-    }
 }

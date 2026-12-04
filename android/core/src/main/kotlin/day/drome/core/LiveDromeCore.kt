@@ -2,6 +2,12 @@ package day.drome.core
 
 import day.drome.core.generated.DromeStore
 import day.drome.core.generated.NewChallenge
+import day.drome.core.generated.PreparedSync
+import day.drome.core.generated.PullResult
+import day.drome.core.generated.SyncContext
+import day.drome.core.generated.SyncResponseChanges
+import day.drome.core.generated.SyncOutcome as StoreSyncOutcome
+import day.drome.core.generated.WireEvent as StoreWireEvent
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -20,7 +26,6 @@ class LiveDromeCore private constructor(
     private val store: DromeStore,
     private val dispatcher: ExecutorCoroutineDispatcher,
 ) : DromeCoreClient {
-
     companion object {
         fun open(databasePath: String): LiveDromeCore = LiveDromeCore(
             store = DromeStore.open(databasePath),
@@ -113,41 +118,11 @@ class LiveDromeCore private constructor(
     override suspend fun resetAllData() = call { it.resetAllData() }
 
     override suspend fun prepareSync(context: String, limit: Int): CoreSyncPreparation = call {
-        CoreSyncPreparation(
-            resetEpoch = it.currentResetEpoch(),
-            deviceId = it.deviceId(),
-            lastServerSeq = it.lastServerSeq(context),
-            events = it.pendingEvents(context, limit.coerceIn(1, 5_000).toUInt()),
-            configJson = it.exportConfigState(),
-        )
+        it.prepareSync(context, limit.coerceIn(1, 5_000).toUInt()).toCoreSyncPreparation()
     }
 
-    override suspend fun applySync(
-        context: String,
-        expectedResetEpoch: Long,
-        ackedUuids: List<String>,
-        remoteEvents: List<WireEvent>,
-        newServerSeq: Long,
-        configJson: String,
-        winnerChallengeId: String?,
-    ): CoreSyncApplication = call {
-        val pushOutcome = it.ackPushed(context, ackedUuids, expectedResetEpoch)
-        if (pushOutcome == SyncOutcome.STALE_RESET) {
-            return@call CoreSyncApplication(
-                pull = PullResult(SyncOutcome.STALE_RESET, 0u),
-                config = SyncOutcome.STALE_RESET,
-            )
-        }
-        val pull = it.applyPullBatch(context, remoteEvents, newServerSeq, expectedResetEpoch)
-        val config = if (pull.outcome == SyncOutcome.STALE_RESET) {
-            SyncOutcome.STALE_RESET
-        } else if (winnerChallengeId != null) {
-            it.adoptActiveChallenge(configJson, winnerChallengeId)
-            SyncOutcome.APPLIED
-        } else {
-            it.applyRemoteConfig(configJson, expectedResetEpoch)
-        }
-        CoreSyncApplication(pull, config)
+    override suspend fun applySyncResponse(localContext: CoreSyncContext, response: CoreSyncResponse): CoreSyncResult = call {
+        it.applySyncResponse(localContext.toStoreSyncContext(), response.toStoreSyncResponse()).toCoreSyncResult()
     }
 
     override fun close() {
@@ -155,3 +130,58 @@ class LiveDromeCore private constructor(
         dispatcher.close()
     }
 }
+
+private class StoreSyncContext(val record: SyncContext) : CoreSyncContext
+
+internal fun PreparedSync.toCoreSyncPreparation() = CoreSyncPreparation(
+    localContext = StoreSyncContext(localContext),
+    request = SyncNetworkRequest(
+        deviceId = deviceId,
+        lastServerSeq = lastServerSeq,
+        events = events.map(StoreWireEvent::toCoreWireEvent),
+        configJson = configJson,
+    ),
+)
+
+internal fun CoreSyncContext.toStoreSyncContext(): SyncContext {
+    require(this is StoreSyncContext) { "Sync context must come from the live store" }
+    return record
+}
+
+internal fun CoreSyncResponse.toStoreSyncResponse() = SyncResponseChanges(
+    ackedUuids = ackedUuids,
+    configJson = configJson,
+    winnerChallengeId = winnerChallengeId,
+    events = events.map(WireEvent::toStoreWireEvent),
+    newLastServerSeq = newLastServerSeq,
+)
+
+internal fun PullResult.toCoreSyncResult() = CoreSyncResult(
+    outcome = when (outcome) {
+        StoreSyncOutcome.APPLIED -> SyncOutcome.APPLIED
+        StoreSyncOutcome.STALE_RESET -> SyncOutcome.STALE_RESET
+    },
+    inserted = inserted,
+)
+
+private fun StoreWireEvent.toCoreWireEvent() = WireEvent(
+    uuid = uuid,
+    challengeId = challengeId,
+    loggedAtEpoch = loggedAtEpoch,
+    tzOffsetSecs = tzOffsetSecs,
+    effectiveDate = effectiveDate,
+    kind = kind,
+    payloadJson = payloadJson,
+    schemaVersion = schemaVersion,
+)
+
+private fun WireEvent.toStoreWireEvent() = StoreWireEvent(
+    uuid = uuid,
+    challengeId = challengeId,
+    loggedAtEpoch = loggedAtEpoch,
+    tzOffsetSecs = tzOffsetSecs,
+    effectiveDate = effectiveDate,
+    kind = kind,
+    payloadJson = payloadJson,
+    schemaVersion = schemaVersion,
+)

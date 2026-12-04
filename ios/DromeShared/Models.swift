@@ -449,11 +449,43 @@ struct BackfilledDay: Sendable, Hashable, Codable {
 
 // MARK: - Sync (Phase 2)
 
+/// The local account and reset generation captured by the store.
+struct SyncContext: Sendable {
+    let accountContext: String
+    let resetEpoch: Int64
+}
+
+struct PreparedSync: Sendable {
+    let localContext: SyncContext
+    let request: SyncRequest
+}
+
+/// The HTTP payload prepared from one store snapshot, with config as raw JSON.
+struct SyncRequest: Sendable {
+    let deviceId: String
+    let lastServerSeq: Int64
+    let events: [WireEvent]
+    let configJSON: String
+}
+
+/// The part of the HTTP response committed by the store.
+struct SyncResponseChanges: Sendable {
+    let ackedUuids: [String]
+    let configJSON: String
+    let winnerChallengeId: String?
+    let events: [WireEvent]
+    let newLastServerSeq: Int64
+}
+
+enum SyncOutcome: Sendable {
+    case applied
+    case staleReset
+}
+
 /// One event serialized for the wire (docs/PHASE2.md "Sync protocol") — a
 /// client event row minus the local rowid. `payloadJson` is the event payload
 /// as JSON text; `photo_done` events cross the wire with `photo_ref` already
-/// stripped (photos never sync in Phase 2). This is plumbing for the iOS
-/// `SyncEngine` (built in the next stage); views never touch it.
+/// stripped (photos never sync in Phase 2).
 struct WireEvent: Sendable, Hashable, Codable {
     var uuid: String
     var challengeId: String

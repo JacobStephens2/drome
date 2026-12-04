@@ -45,25 +45,18 @@ class SyncEngine(
         var rounds = 0
         do {
             val prepared = core.prepareSync(context)
-            val response = transport.exchange(
-                SyncNetworkRequest(
-                    deviceId = prepared.deviceId,
-                    lastServerSeq = prepared.lastServerSeq,
-                    events = prepared.events,
-                    configJson = prepared.configJson,
+            val response = transport.exchange(prepared.request, token)
+            val applied = core.applySyncResponse(
+                localContext = prepared.localContext,
+                response = CoreSyncResponse(
+                    ackedUuids = response.ackedUuids,
+                    configJson = response.configJson,
+                    winnerChallengeId = response.conflict?.winnerChallengeId,
+                    events = response.events,
+                    newLastServerSeq = response.newLastServerSeq,
                 ),
-                token,
             )
-            val applied = core.applySync(
-                context = context,
-                expectedResetEpoch = prepared.resetEpoch,
-                ackedUuids = response.ackedUuids,
-                remoteEvents = response.events,
-                newServerSeq = response.newLastServerSeq,
-                configJson = response.configJson,
-                winnerChallengeId = response.conflict?.winnerChallengeId,
-            )
-            if (applied.pull.outcome == SyncOutcome.STALE_RESET || applied.config == SyncOutcome.STALE_RESET) {
+            if (applied.outcome == SyncOutcome.STALE_RESET) {
                 return@withLock false
             }
             rounds++

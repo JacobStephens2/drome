@@ -30,6 +30,10 @@ WaterLogEntry = "UniWaterLogEntry"
 ChugCheck = "UniChugCheck"
 DromeError = "UniDromeError"
 WireEvent = "UniWireEvent"
+PreparedSync = "UniPreparedSync"
+SyncContext = "UniSyncContext"
+SyncOutcome = "UniSyncOutcome"
+SyncResponseChanges = "UniSyncResponseChanges"
 
 # Android bindings live in their own Kotlin package, so unlike Swift they do
 # not collide with the hand-written facade models. Keep the generated package
