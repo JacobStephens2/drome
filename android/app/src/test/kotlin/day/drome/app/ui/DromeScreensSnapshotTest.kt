@@ -17,6 +17,7 @@ import day.drome.core.MockDromeCore
 import kotlinx.coroutines.runBlocking
 import org.junit.Rule
 import org.junit.Test
+import java.time.LocalDate
 
 abstract class DromeScreensSnapshotContract(nightMode: NightMode) {
     @get:Rule
@@ -38,7 +39,9 @@ abstract class DromeScreensSnapshotContract(nightMode: NightMode) {
         )
     }
 
-    @Test fun onboarding() = snapshot { OnboardingScreen(actions) }
+    @Test fun onboarding() = snapshot {
+        OnboardingScreen(actions, initialStartDate = LocalDate.of(2026, 7, 20))
+    }
 
     @Test fun today() = snapshot { TodayScreen(fixture, actions, choosePhoto = {}) }
 

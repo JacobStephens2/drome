@@ -799,11 +799,9 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
         events.removeAll()
         closedDates.removeAll()
         goalChanges.removeAll()
-        // Mirror the core's sync/reset epoch invariant: bump the reset
-        // generation and zero the pull cursor, so any in-flight round-trip's
-        // tail writes (carrying the pre-reset epoch) are recognized as stale.
+        // Discard in-flight responses and clear each account's pull cursor.
         mockResetEpoch += 1
-        mockLastServerSeq = 0
+        mockLastServerSeq.removeAll()
     }
 
     func exportCsv() throws -> String {
@@ -831,67 +829,30 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
     // against LiveDromeCore. These keep MockDromeCore conforming and behave
     // as a store that never has anything to sync (empty push, no-op pull).
 
-    private let mockDeviceId = "mock-device"
-    private var mockLastServerSeq: Int64 = 0
+    private var mockLastServerSeq: [String: Int64] = [:]
     private var mockResetEpoch: Int64 = 0
 
-    func deviceId() throws -> String { mockDeviceId }
-
-    func currentResetEpoch() throws -> Int64 {
+    func prepareSync(context: String, limit: UInt32) throws -> PreparedSync {
         lock.lock(); defer { lock.unlock() }
-        return mockResetEpoch
+        return PreparedSync(
+            localContext: SyncContext(accountContext: context, resetEpoch: mockResetEpoch),
+            request: SyncRequest(
+                deviceId: "mock-device",
+                lastServerSeq: mockLastServerSeq[context, default: 0],
+                events: [],
+                configJSON: "{}"
+            )
+        )
     }
 
-    func pendingEvents(context: String, limit: UInt32) throws -> [WireEvent] { [] }
-
-    @discardableResult
-    func ackPushed(context: String, uuids: [String], expectedResetEpoch: Int64) throws
-        -> SyncOutcome
-    {
+    func applySyncResponse(
+        localContext: SyncContext,
+        response: SyncResponseChanges
+    ) throws -> SyncOutcome {
         lock.lock(); defer { lock.unlock() }
-        return expectedResetEpoch == mockResetEpoch ? .applied : .staleReset
-    }
-
-    @discardableResult
-    func applyRemoteEvents(_ events: [WireEvent]) throws -> UInt32 { 0 }
-
-    func exportConfigState() throws -> String { "{}" }
-
-    @discardableResult
-    func applyRemoteConfig(_ blockJson: String, expectedResetEpoch: Int64) throws -> SyncOutcome {
-        lock.lock(); defer { lock.unlock() }
-        return expectedResetEpoch == mockResetEpoch ? .applied : .staleReset
-    }
-
-    func adoptActiveChallenge(blockJson: String, winnerChallengeId: String) throws {}
-
-    func lastServerSeq(context: String) throws -> Int64 {
-        lock.lock(); defer { lock.unlock() }
-        return mockLastServerSeq
-    }
-
-    @discardableResult
-    func setLastServerSeq(context: String, seq: Int64, expectedResetEpoch: Int64) throws
-        -> SyncOutcome
-    {
-        lock.lock(); defer { lock.unlock() }
-        guard expectedResetEpoch == mockResetEpoch else { return .staleReset }
-        mockLastServerSeq = seq
+        guard localContext.resetEpoch == mockResetEpoch else { return .staleReset }
+        let context = localContext.accountContext
+        mockLastServerSeq[context] = max(mockLastServerSeq[context, default: 0], response.newLastServerSeq)
         return .applied
-    }
-
-    @discardableResult
-    func applyPullBatch(
-        context: String,
-        events: [WireEvent],
-        newLastServerSeq: Int64,
-        expectedResetEpoch: Int64
-    ) throws -> PullResult {
-        lock.lock(); defer { lock.unlock() }
-        guard expectedResetEpoch == mockResetEpoch else {
-            return PullResult(outcome: .staleReset, inserted: 0)
-        }
-        mockLastServerSeq = newLastServerSeq
-        return PullResult(outcome: .applied, inserted: 0)
     }
 }

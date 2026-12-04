@@ -36,34 +36,28 @@ projections never sync, they recompute.
   uuid** (replays are no-ops), assigns server_seq, acks with the uuids + new seqs.
 - **Pull**: client sends its `last_server_seq`; server returns newer events from
   *other* devices, **scoped to the account's one active challenge** (archived-loser
-  events never propagate — see below), and the client applies them idempotently
-  (skip uuids it already has) AND advances the cursor **in one core transaction**
-  (`apply_pull_batch`), so a crash can never advance the cursor past events that
-  were not durably applied. A device that ran a local "Start over"
-  (`reset_all_data`) re-mints its device id, so on its next sync the server no
-  longer treats that account's server-held events as this device's self-echoes and
-  returns them — the reset device recovers its full history (uuid dedup keeps the
-  re-pull idempotent, so a steady-state sync neither loops nor duplicates).
-- **Reset epoch (sync/reset atomicity — a core-enforced invariant)**: a local
-  "Start over" and an in-flight sync round-trip must not corrupt each other. The
-  store keeps a monotonic `reset_epoch` in a single-row `sync_epoch` table that is
-  the ONE piece of sync state `reset_all_data` does not wipe — it *increments* it,
-  in the same transaction as the wipe. The SyncEngine reads the epoch ONCE at the
-  start of a round-trip (`current_reset_epoch`) and threads it back into every
-  cursor-or-state-**mutating** tail write — `ack_pushed`, `apply_remote_config`,
-  `set_last_server_seq`, and `apply_pull_batch`. Each of those becomes a NO-OP,
-  returning a typed `StaleReset` signal (NOT an error that breaks the flow), when
-  the captured epoch no longer equals the store's current epoch. So a
-  `reset_all_data` that lands between a round-trip's start and its tail invalidates
-  that entire tail: a stale round-trip can never re-create `sync_state` with a
-  pre-reset `last_server_seq`. Without this, a stale tail (`apply_pull_batch(ctx,
-  [], N)`) would drag the pull cursor back to `N` after the reset zeroed it, so
-  every later clean pull (`server_seq > N`) would skip the account's own
-  re-pullable history forever — silent, permanent data loss a re-sync cannot fix.
-  The happy path is unchanged (a round-trip with no interleaved reset has matching
-  epochs and applies normally); a post-reset clean sync starts fresh at cursor 0
-  and recovers full history. The epoch is purely client-side — the server neither
-  sees nor needs it.
+  events never propagate — see below). The client skips UUIDs it already has.
+  A device that ran a local "Start over" (`reset_all_data`) re-mints its device
+  ID. On its next sync the server sees the previous device ID as a different
+  device and returns its server-held history. UUID dedup keeps this pull idempotent.
+- **Client transactions**. iOS and Android use the same two `DromeStore`
+  operations through UniFFI. `prepare_sync(context, limit)` uses one immediate
+  SQLite transaction to get or mint the device ID and read the capped push
+  events, pull cursor, config, and reset epoch from the same snapshot. The app
+  sends the request fields to `POST /v1/sync` after the transaction completes.
+  It then passes the originating local record (account context and epoch) and
+  the response changes to `apply_sync_response`. A new immediate transaction
+  checks the epoch, records the push acknowledgement, merges config or adopts
+  the conflict winner, inserts pulled history, and advances that account's
+  cursor without rewinding it. A failure rolls back the whole response so it
+  can be retried.
+- **Reset epoch**. `reset_all_data` increments the single-row `sync_epoch`
+  generation in the same transaction as the wipe. If it ran after preparation,
+  `apply_sync_response` returns `StaleReset` before any response writes, including
+  conflict winner adoption. The next round-trip starts at cursor 0 and can
+  recover the account's history. The iOS sync engine schedules a fresh round-trip
+  when it receives `StaleReset`. The epoch and context remain on the device.
+  The HTTP request and response fields are unchanged.
 - Water totals, task states, runs: correct by construction — events merge additively,
   order-independent up to per-day recompute; per-event `logged_at`/`effective_date`
   travel with the event so attribution is identical on every device.
@@ -74,23 +68,27 @@ projections never sync, they recompute.
   challenge wins; a device pushing a *different* active challenge gets it stored
   archived (`sync_conflict` label) and the sync response carries
   `active_challenge_conflict { archived_challenge_id, winner_challenge_id }`. The
-  loser MUST adopt the winner via `adopt_active_challenge(winner_config, winner_id)`,
-  which force-archives its local challenge and adopts the winner **regardless of the
-  config LWW stamp** — plain `apply_remote_config` cannot, because a loser whose
-  challenge was created later has a newer stamp and would silently keep its own
-  forever (permanent split-brain). Loser events stay owned by the archived (loser)
-  challenge id: projections read only the *active* challenge's events, so they are
-  never mixed into the winner's day/summary, and the server's active-challenge-scoped
-  pull never propagates them to other devices. The client surfaces this honestly
+  client passes the winner ID to `apply_sync_response`, which archives the local
+  loser and adopts the winner **regardless of the config LWW stamp**. This lets a
+  device whose own challenge was created later converge on the server's winner.
+  When a remote challenge becomes active, the store discards the previous
+  challenge's config stamps. An omitted slot has no stamp and stays out of
+  outgoing config until its first received value or local edit. If the winner
+  cannot be made active, the response rolls back.
+  Once the winner is active, its slots merge by LWW so a delayed conflict
+  response preserves newer edits.
+  Loser events stay owned by the archived challenge ID. Projections and server
+  pulls use the active challenge's events. iOS surfaces the adoption
   ("This phone's challenge was archived — your account already has one").
 - **Photos never sync in Phase 2**: the `photo_done` event syncs WITHOUT `photo_ref`
   (stripped client-side before push; refs are meaningless off-device). Opt-in encrypted
   photo sync is a later, separate design.
-- Client engine: `core/` gains a sync module (pull-new-local-events, apply-remote-events,
-  config LWW merge, watermarks table) exposed via UniFFI; the iOS `SyncEngine` (Swift)
-  only moves JSON over URLSession and stamps time. Sync is opportunistic (foreground +
-  after logs, debounced); local-first stays the source of truth; the app is fully
-  functional signed-out (accounts are opt-in, required only for sync/groups).
+- On iOS, sync is opportunistic (foreground + after logs, debounced). After an
+  applied response, the app refreshes local projections even when only config changed.
+  It schedules another round-trip after conflict adoption, a full push batch,
+  or a response indicating more events to pull. The local store is the source
+  of truth, and the app is fully functional signed-out (accounts are opt-in for
+  sync and groups).
 
 ## Auth (Sign in with Apple)
 

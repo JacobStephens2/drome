@@ -14,18 +14,15 @@ typealias DromeException = day.drome.core.generated.DromeException
 typealias ExtraDef = day.drome.core.generated.ExtraDef
 typealias LocalInstant = day.drome.core.generated.LocalInstant
 typealias LogResult = day.drome.core.generated.LogResult
-typealias PullResult = day.drome.core.generated.PullResult
 typealias RevocableTask = day.drome.core.generated.RevocableTask
 typealias RevocableTasks = day.drome.core.generated.RevocableTasks
 typealias RulesetKind = day.drome.core.generated.RulesetKind
 typealias ShareCardData = day.drome.core.generated.ShareCardData
 typealias ShareCardWorkout = day.drome.core.generated.ShareCardWorkout
-typealias SyncOutcome = day.drome.core.generated.SyncOutcome
 typealias TodayState = day.drome.core.generated.TodayState
 typealias WaterLogEntry = day.drome.core.generated.WaterLogEntry
 typealias WaterState = day.drome.core.generated.WaterState
 typealias WeekExtraState = day.drome.core.generated.WeekExtraState
-typealias WireEvent = day.drome.core.generated.WireEvent
 typealias WorkoutEntry = day.drome.core.generated.WorkoutEntry
 
 object CoreTasks {
@@ -48,18 +45,36 @@ data class ChallengeDraft(
     val currentBook: String = "",
 )
 
+/** The local record returned by the store for a prepared exchange. */
+interface CoreSyncContext
+
 data class CoreSyncPreparation(
-    val resetEpoch: Long,
-    val deviceId: String,
-    val lastServerSeq: Long,
-    val events: List<WireEvent>,
-    val configJson: String,
+    val localContext: CoreSyncContext,
+    val request: SyncNetworkRequest,
 )
 
-data class CoreSyncApplication(
-    val pull: PullResult,
-    val config: SyncOutcome,
+data class WireEvent(
+    val uuid: String,
+    val challengeId: String,
+    val loggedAtEpoch: Long,
+    val tzOffsetSecs: Int,
+    val effectiveDate: String?,
+    val kind: String,
+    val payloadJson: String,
+    val schemaVersion: Long,
 )
+
+data class CoreSyncResponse(
+    val ackedUuids: List<String>,
+    val configJson: String,
+    val winnerChallengeId: String?,
+    val events: List<WireEvent>,
+    val newLastServerSeq: Long,
+)
+
+enum class SyncOutcome { APPLIED, STALE_RESET }
+
+data class CoreSyncResult(val outcome: SyncOutcome, val inserted: UInt)
 
 object WaterUnits {
     const val MILLILITERS_PER_GALLON = 3_785L

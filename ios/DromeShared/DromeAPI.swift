@@ -88,18 +88,7 @@ enum DromeAPIError: Error, Equatable {
     }
 }
 
-// MARK: - SyncEngine-facing request / response
-
-/// One sync round-trip's payload, in core-facade terms: the pending events and
-/// the config block as its raw JSON (from `exportConfigState()`), so the engine
-/// never re-types what the core owns.
-struct SyncRequest {
-    var deviceId: String
-    var lastServerSeq: Int64
-    var events: [WireEvent]
-    /// The config block JSON from `DromeCoreClient.exportConfigState()`.
-    var configJSON: String
-}
+// MARK: - SyncEngine-facing response
 
 struct SyncResponse {
     var ackedUuids: [String]
@@ -108,14 +97,13 @@ struct SyncResponse {
     /// True when the server capped this pull and more events remain past
     /// `newLastServerSeq`; the engine re-triggers a round-trip to drain them.
     var moreToPull: Bool
-    /// The account's canonical config JSON — feed to `applyRemoteConfig` (or
-    /// `adoptActiveChallenge` when `activeChallengeConflict` is set).
+    /// The account's canonical config JSON for `applySyncResponse`.
     var configJSON: String
     var activeChallengeConflict: ActiveChallengeConflict?
 }
 
 /// This device's active challenge lost the one-active-challenge race; its
-/// challenge was archived and the winner is in `SyncResponse.config`.
+/// challenge was archived and the winner is in `SyncResponse.configJSON`.
 struct ActiveChallengeConflict: Equatable {
     var archivedChallengeId: String
     var winnerChallengeId: String
