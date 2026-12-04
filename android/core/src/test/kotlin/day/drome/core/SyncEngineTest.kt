@@ -4,6 +4,8 @@ import day.drome.core.generated.PreparedSync
 import day.drome.core.generated.PullResult
 import day.drome.core.generated.SyncContext
 import day.drome.core.generated.SyncResponseChanges
+import day.drome.core.generated.SyncOutcome as StoreSyncOutcome
+import day.drome.core.generated.WireEvent as StoreWireEvent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,8 +32,12 @@ class SyncEngineTest {
         val account = "account:1"
         val push = waterEvent("push", "local-challenge", 350)
         val pull = waterEvent("pull", "winner", 475)
-        val start = CoreSyncPreparation(object : CoreSyncContext {}, "mock-device", listOf(push), 10, """{"challenge":{}}""")
-        val continuation = CoreSyncPreparation(object : CoreSyncContext {}, "mock-device", emptyList(), 11, "{}")
+        val start = CoreSyncPreparation(
+            object : CoreSyncContext {}, SyncNetworkRequest("mock-device", 10, listOf(push), """{"challenge":{}}"""),
+        )
+        val continuation = CoreSyncPreparation(
+            object : CoreSyncContext {}, SyncNetworkRequest("mock-device", 11, emptyList(), "{}"),
+        )
         val firstResponse = SyncNetworkResponse(
             ackedUuids = listOf("push"),
             events = listOf(pull),
@@ -107,27 +113,28 @@ class SyncEngineTest {
 
     @Test fun liveBindingPreservesPreparationAndOriginalContext() {
         val context = SyncContext("account:1", 5)
-        val events = listOf(waterEvent("push", "challenge", 350))
-        val prepared = PreparedSync(context, "phone", events, 12, """{"challenge":{}}""").toCoreSyncPreparation()
+        val event = StoreWireEvent("push", "challenge", 1_783_209_600, 0, "2026-07-04", "water_add", """{"ml":350}""", 1)
+        val prepared = PreparedSync(context, "phone", listOf(event), 12, """{"challenge":{}}""").toCoreSyncPreparation()
 
         assertSame(context, prepared.localContext.toStoreSyncContext())
-        assertEquals("phone", prepared.deviceId)
-        assertEquals(events, prepared.events)
-        assertEquals(12L, prepared.lastServerSeq)
-        assertEquals("""{"challenge":{}}""", prepared.configJson)
+        assertEquals(
+            SyncNetworkRequest("phone", 12, listOf(waterEvent("push", "challenge", 350)), """{"challenge":{}}"""),
+            prepared.request,
+        )
     }
 
     @Test fun liveBindingPreservesResponseChangesAndResult() {
         val events = listOf(waterEvent("pull", "winner", 475))
         val response = CoreSyncResponse(listOf("push"), """{"challenge":{"id":"winner"}}""", "winner", events, 13)
+        val event = StoreWireEvent("pull", "winner", 1_783_209_600, 0, "2026-07-04", "water_add", """{"ml":475}""", 1)
 
         assertEquals(
-            SyncResponseChanges(listOf("push"), """{"challenge":{"id":"winner"}}""", "winner", events, 13),
+            SyncResponseChanges(listOf("push"), """{"challenge":{"id":"winner"}}""", "winner", listOf(event), 13),
             response.toStoreSyncResponse(),
         )
         assertNull(response.copy(winnerChallengeId = null).toStoreSyncResponse().winnerChallengeId)
-        assertEquals(CoreSyncResult(SyncOutcome.APPLIED, 1u), PullResult(SyncOutcome.APPLIED, 1u).toCoreSyncResult())
-        assertEquals(CoreSyncResult(SyncOutcome.STALE_RESET, 0u), PullResult(SyncOutcome.STALE_RESET, 0u).toCoreSyncResult())
+        assertEquals(CoreSyncResult(SyncOutcome.APPLIED, 1u), PullResult(StoreSyncOutcome.APPLIED, 1u).toCoreSyncResult())
+        assertEquals(CoreSyncResult(SyncOutcome.STALE_RESET, 0u), PullResult(StoreSyncOutcome.STALE_RESET, 0u).toCoreSyncResult())
     }
 
     private fun waterEvent(uuid: String, challengeId: String, ml: Int) = WireEvent(

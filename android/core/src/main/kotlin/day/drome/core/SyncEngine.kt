@@ -45,15 +45,7 @@ class SyncEngine(
         var rounds = 0
         do {
             val prepared = core.prepareSync(context)
-            val response = transport.exchange(
-                SyncNetworkRequest(
-                    deviceId = prepared.deviceId,
-                    lastServerSeq = prepared.lastServerSeq,
-                    events = prepared.events,
-                    configJson = prepared.configJson,
-                ),
-                token,
-            )
+            val response = transport.exchange(prepared.request, token)
             val applied = core.applySyncResponse(
                 localContext = prepared.localContext,
                 response = CoreSyncResponse(

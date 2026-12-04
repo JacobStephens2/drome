@@ -363,7 +363,7 @@ fn second_connection_reset_invalidates_ordinary_and_conflict_responses() {
 fn a_losing_challenges_preset_stamp_cannot_mask_a_winner_slot() {
     let day = "2026-07-04";
     let (_winner_dir, winner) = store_a();
-    let (_loser_dir, loser) = store_a();
+    let (loser_dir, loser) = store_a();
     let winner_id = winner.active_challenge().unwrap().unwrap().id;
     let preset = drome_core::ContainerPreset {
         id: "winner-bottle".into(),
@@ -372,7 +372,7 @@ fn a_losing_challenges_preset_stamp_cannot_mask_a_winner_slot() {
         sort_order: 0,
     };
     winner
-        .update_presets(vec![preset.clone()], at(day, 10, 0))
+        .update_presets(vec![preset.clone()], at(day, 8, 59))
         .unwrap();
     loser.update_presets(vec![], at(day, 12, 0)).unwrap();
 
@@ -392,6 +392,10 @@ fn a_losing_challenges_preset_stamp_cannot_mask_a_winner_slot() {
     loser
         .apply_sync_response(first.local_context, partial_response.clone())
         .unwrap();
+    let loser = DromeStore::open(store_path(&loser_dir)).unwrap();
+    let next = loser.prepare_sync(CTX.into(), 0).unwrap();
+    let next_config: drome_core::ConfigBlock = serde_json::from_str(&next.config_json).unwrap();
+    assert!(next_config.presets.is_none());
     loser
         .apply_sync_response(
             second.local_context,
@@ -403,6 +407,37 @@ fn a_losing_challenges_preset_stamp_cannot_mask_a_winner_slot() {
         .unwrap();
 
     assert_eq!(loser.container_presets().unwrap(), vec![preset]);
+}
+
+#[test]
+fn first_sync_accepts_winner_slots_stamped_when_the_challenge_was_created() {
+    let created_at = at("2026-07-04", 9, 0);
+    let (_source_dir, source) = open_store();
+    source
+        .create_challenge(challenge_cfg("2026-06-21", created_at))
+        .unwrap();
+    let preset = drome_core::ContainerPreset {
+        id: "winner-bottle".into(),
+        name: "Winner bottle".into(),
+        ml: 400,
+        sort_order: 0,
+    };
+    source
+        .update_presets(vec![preset.clone()], created_at)
+        .unwrap();
+    let mut config: drome_core::ConfigBlock =
+        serde_json::from_str(&source.prepare_sync(CTX.into(), 0).unwrap().config_json).unwrap();
+    config.presets.as_mut().unwrap().device_id = "0".into();
+    let (_fresh_dir, fresh) = open_store();
+    let prepared = fresh.prepare_sync(CTX.into(), 0).unwrap();
+    assert!(prepared.device_id.as_str() > "0");
+    fresh
+        .apply_sync_response(
+            prepared.local_context,
+            config_response(serde_json::to_string(&config).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(fresh.container_presets().unwrap(), vec![preset]);
 }
 
 #[test]

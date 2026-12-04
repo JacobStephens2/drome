@@ -24,6 +24,9 @@ use crate::time::{self, LocalInstant};
 pub const SLOT_CHALLENGE: &str = "challenge";
 pub const SLOT_PRESETS: &str = "presets";
 pub const SLOT_EXTRAS: &str = "extras";
+// A local metadata row that identifies the active challenge received via sync.
+// An unstamped slot for that challenge is waiting for its first real value.
+const REMOTE_CHALLENGE: &str = "remote_challenge";
 
 /// Whether a response applied or a local "Start over" invalidated it.
 /// On `StaleReset`, the caller discards the response and prepares a fresh
@@ -415,18 +418,30 @@ fn slot_meta(conn: &Connection, slot: &str) -> Result<Option<(i64, String)>> {
     .map_err(DromeError::from)
 }
 
-/// The local LWW stamp a remote slot competes against. A store with config
-/// but no stamp (created before sync existed) claims its challenge's
-/// `created_at` under this device's id, so genuine remote edits still win
-/// but an empty/older remote block can never clobber real local config.
-fn local_stamp(conn: &Connection, slot: &str) -> Result<Option<(i64, String)>> {
+/// Use a creation-time stamp for existing local config without stored stamps.
+/// Slots of a remotely activated challenge stay absent until received or edited.
+fn config_stamp(
+    conn: &Connection,
+    slot: &str,
+    challenge: &Challenge,
+) -> Result<Option<(i64, String)>> {
     if let Some(meta) = slot_meta(conn, slot)? {
         return Ok(Some(meta));
     }
-    match crate::api::load_active_challenge(conn)? {
-        Some(c) => Ok(Some((c.created_at.epoch_secs, ensure_device_id(conn)?))),
-        None => Ok(None),
+    if slot_meta(conn, REMOTE_CHALLENGE)?.is_some_and(|(_, id)| id == challenge.id) {
+        return Ok(None);
     }
+    Ok(Some((
+        challenge.created_at.epoch_secs,
+        ensure_device_id(conn)?,
+    )))
+}
+
+fn begin_remote_challenge_config(conn: &Connection, challenge_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM config_meta", [])?;
+    // Keep provenance in the existing metadata table. For this row the second
+    // column is unused and the third carries the challenge ID.
+    set_slot_meta(conn, REMOTE_CHALLENGE, 0, challenge_id)
 }
 
 /// This store's current config block with per-slot LWW stamps. Empty block
@@ -436,35 +451,34 @@ pub(crate) fn export_config_block(conn: &Connection) -> Result<ConfigBlock> {
     let Some(challenge) = crate::api::load_active_challenge(conn)? else {
         return Ok(ConfigBlock::default());
     };
-    let device_id = ensure_device_id(conn)?;
-    let fallback = (challenge.created_at.epoch_secs, device_id);
-    let stamp = |slot: &str| -> Result<(i64, String)> {
-        Ok(slot_meta(conn, slot)?.unwrap_or_else(|| fallback.clone()))
+    let presets = match config_stamp(conn, SLOT_PRESETS, &challenge)? {
+        Some((updated_at_epoch, device_id)) => Some(ConfigPresetsSlot {
+            updated_at_epoch,
+            device_id,
+            challenge_id: challenge.id.clone(),
+            presets: crate::api::load_presets(conn, &challenge.id)?,
+        }),
+        None => None,
     };
-    let (c_at, c_dev) = stamp(SLOT_CHALLENGE)?;
-    let (p_at, p_dev) = stamp(SLOT_PRESETS)?;
-    let (x_at, x_dev) = stamp(SLOT_EXTRAS)?;
-    let presets = crate::api::load_presets(conn, &challenge.id)?;
-    let extras = crate::api::load_extra_defs(conn, &challenge.id)?;
-    let challenge_id = challenge.id.clone();
+    let extras = match config_stamp(conn, SLOT_EXTRAS, &challenge)? {
+        Some((updated_at_epoch, device_id)) => Some(ConfigExtrasSlot {
+            updated_at_epoch,
+            device_id,
+            challenge_id: challenge.id.clone(),
+            extras: crate::api::load_extra_defs(conn, &challenge.id)?,
+        }),
+        None => None,
+    };
     Ok(ConfigBlock {
-        challenge: Some(ConfigChallengeSlot {
-            updated_at_epoch: c_at,
-            device_id: c_dev,
-            challenge,
-        }),
-        presets: Some(ConfigPresetsSlot {
-            updated_at_epoch: p_at,
-            device_id: p_dev,
-            challenge_id: challenge_id.clone(),
-            presets,
-        }),
-        extras: Some(ConfigExtrasSlot {
-            updated_at_epoch: x_at,
-            device_id: x_dev,
-            challenge_id,
-            extras,
-        }),
+        challenge: config_stamp(conn, SLOT_CHALLENGE, &challenge)?.map(
+            |(updated_at_epoch, device_id)| ConfigChallengeSlot {
+                updated_at_epoch,
+                device_id,
+                challenge,
+            },
+        ),
+        presets,
+        extras,
     })
 }
 
@@ -489,9 +503,6 @@ pub(crate) fn apply_sync_conflict(
     if crate::api::load_active_challenge(conn)?.is_some_and(|active| active.id == winner_id) {
         apply_config_slots(conn, block, ConfigMerge::ActiveWinner(winner_id))?;
     } else {
-        // Stamps describe the active challenge. Clear the loser's stamps so
-        // omitted winner slots can accept their own updates later.
-        conn.execute("DELETE FROM config_meta", [])?;
         adopt_active_challenge(conn, block, winner_id)?;
     }
     if crate::api::load_active_challenge(conn)?.is_none_or(|active| active.id != winner_id) {
@@ -513,6 +524,7 @@ pub(crate) fn apply_sync_conflict(
 /// archiving every other local challenge. Idempotent. Caller holds a write tx.
 fn adopt_active_challenge(conn: &Connection, block: &ConfigBlock, winner_id: &str) -> Result<()> {
     validate_wire_id(winner_id, "winner challenge id")?;
+    begin_remote_challenge_config(conn, winner_id)?;
     apply_config_slots(conn, block, ConfigMerge::AdoptWinner(winner_id))?;
     // Belt-and-suspenders: only once the winner row is actually present locally,
     // make it the sole active challenge (covers a response that named a winner
@@ -574,7 +586,10 @@ fn apply_config_slots(
 }
 
 fn remote_wins(conn: &Connection, slot: &str, updated_at: i64, device_id: &str) -> Result<bool> {
-    let local = local_stamp(conn, slot)?;
+    let local = match crate::api::load_active_challenge(conn)? {
+        Some(challenge) => config_stamp(conn, slot, &challenge)?,
+        None => None,
+    };
     Ok(lww_wins(
         (updated_at, device_id),
         local.as_ref().map(|(t, d)| (*t, d.as_str())),
@@ -601,6 +616,10 @@ fn apply_challenge_slot(conn: &Connection, slot: &ConfigChallengeSlot, force: bo
         c.initial_water_goal_ml,
     )?;
     if c.active {
+        if !force && crate::api::load_active_challenge(conn)?.is_none_or(|active| active.id != c.id)
+        {
+            begin_remote_challenge_config(conn, &c.id)?;
+        }
         // One active challenge per store: adopting a remote active challenge
         // archives any other local one (its events stay in the log).
         conn.execute(

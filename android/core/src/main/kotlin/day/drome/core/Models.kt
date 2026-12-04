@@ -19,12 +19,10 @@ typealias RevocableTasks = day.drome.core.generated.RevocableTasks
 typealias RulesetKind = day.drome.core.generated.RulesetKind
 typealias ShareCardData = day.drome.core.generated.ShareCardData
 typealias ShareCardWorkout = day.drome.core.generated.ShareCardWorkout
-typealias SyncOutcome = day.drome.core.generated.SyncOutcome
 typealias TodayState = day.drome.core.generated.TodayState
 typealias WaterLogEntry = day.drome.core.generated.WaterLogEntry
 typealias WaterState = day.drome.core.generated.WaterState
 typealias WeekExtraState = day.drome.core.generated.WeekExtraState
-typealias WireEvent = day.drome.core.generated.WireEvent
 typealias WorkoutEntry = day.drome.core.generated.WorkoutEntry
 
 object CoreTasks {
@@ -52,10 +50,18 @@ interface CoreSyncContext
 
 data class CoreSyncPreparation(
     val localContext: CoreSyncContext,
-    val deviceId: String,
-    val events: List<WireEvent>,
-    val lastServerSeq: Long,
-    val configJson: String,
+    val request: SyncNetworkRequest,
+)
+
+data class WireEvent(
+    val uuid: String,
+    val challengeId: String,
+    val loggedAtEpoch: Long,
+    val tzOffsetSecs: Int,
+    val effectiveDate: String?,
+    val kind: String,
+    val payloadJson: String,
+    val schemaVersion: Long,
 )
 
 data class CoreSyncResponse(
@@ -65,6 +71,8 @@ data class CoreSyncResponse(
     val events: List<WireEvent>,
     val newLastServerSeq: Long,
 )
+
+enum class SyncOutcome { APPLIED, STALE_RESET }
 
 data class CoreSyncResult(val outcome: SyncOutcome, val inserted: UInt)
 

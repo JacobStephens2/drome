@@ -95,10 +95,7 @@ class MockDromeCore : DromeCoreClient {
     override suspend fun resetAllData() { challenge = null }
     override suspend fun prepareSync(context: String, limit: Int) = CoreSyncPreparation(
         localContext = MockSyncContext,
-        deviceId = "mock-device",
-        events = emptyList(),
-        lastServerSeq = 0,
-        configJson = "{}",
+        request = SyncNetworkRequest("mock-device", 0, emptyList(), "{}"),
     )
 
     override suspend fun applySyncResponse(localContext: CoreSyncContext, response: CoreSyncResponse) =

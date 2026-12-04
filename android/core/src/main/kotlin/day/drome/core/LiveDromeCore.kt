@@ -6,6 +6,8 @@ import day.drome.core.generated.PreparedSync
 import day.drome.core.generated.PullResult
 import day.drome.core.generated.SyncContext
 import day.drome.core.generated.SyncResponseChanges
+import day.drome.core.generated.SyncOutcome as StoreSyncOutcome
+import day.drome.core.generated.WireEvent as StoreWireEvent
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -133,10 +135,12 @@ private class StoreSyncContext(val record: SyncContext) : CoreSyncContext
 
 internal fun PreparedSync.toCoreSyncPreparation() = CoreSyncPreparation(
     localContext = StoreSyncContext(localContext),
-    deviceId = deviceId,
-    events = events,
-    lastServerSeq = lastServerSeq,
-    configJson = configJson,
+    request = SyncNetworkRequest(
+        deviceId = deviceId,
+        lastServerSeq = lastServerSeq,
+        events = events.map(StoreWireEvent::toCoreWireEvent),
+        configJson = configJson,
+    ),
 )
 
 internal fun CoreSyncContext.toStoreSyncContext(): SyncContext {
@@ -148,8 +152,36 @@ internal fun CoreSyncResponse.toStoreSyncResponse() = SyncResponseChanges(
     ackedUuids = ackedUuids,
     configJson = configJson,
     winnerChallengeId = winnerChallengeId,
-    events = events,
+    events = events.map(WireEvent::toStoreWireEvent),
     newLastServerSeq = newLastServerSeq,
 )
 
-internal fun PullResult.toCoreSyncResult() = CoreSyncResult(outcome, inserted)
+internal fun PullResult.toCoreSyncResult() = CoreSyncResult(
+    outcome = when (outcome) {
+        StoreSyncOutcome.APPLIED -> SyncOutcome.APPLIED
+        StoreSyncOutcome.STALE_RESET -> SyncOutcome.STALE_RESET
+    },
+    inserted = inserted,
+)
+
+private fun StoreWireEvent.toCoreWireEvent() = WireEvent(
+    uuid = uuid,
+    challengeId = challengeId,
+    loggedAtEpoch = loggedAtEpoch,
+    tzOffsetSecs = tzOffsetSecs,
+    effectiveDate = effectiveDate,
+    kind = kind,
+    payloadJson = payloadJson,
+    schemaVersion = schemaVersion,
+)
+
+private fun WireEvent.toStoreWireEvent() = StoreWireEvent(
+    uuid = uuid,
+    challengeId = challengeId,
+    loggedAtEpoch = loggedAtEpoch,
+    tzOffsetSecs = tzOffsetSecs,
+    effectiveDate = effectiveDate,
+    kind = kind,
+    payloadJson = payloadJson,
+    schemaVersion = schemaVersion,
+)

@@ -58,20 +58,20 @@ class NativeCoreSmokeTest {
                         SyncTransport { request, _ ->
                             assertEquals(0L, request.lastServerSeq)
                             assertTrue(request.events.isEmpty())
-                            SyncNetworkResponse(emptyList(), prepared.events, 7, false, configJson, null)
+                            SyncNetworkResponse(emptyList(), prepared.request.events, 7, false, configJson, null)
                         },
                         AccessTokenProvider { "test-token" },
                     )
 
                     assertTrue(runCatching { engine.syncNow(account) }.exceptionOrNull() is DromeException)
-                    assertEquals("Failed response advanced the pull cursor", 0L, fresh.prepareSync(account).lastServerSeq)
+                    assertEquals("Failed response advanced the pull cursor", 0L, fresh.prepareSync(account).request.lastServerSeq)
                     assertNull(fresh.activeChallenge())
 
-                    configJson = prepared.configJson
+                    configJson = prepared.request.configJson
                     assertTrue(engine.syncNow(account))
                     assertEquals(challenge, fresh.activeChallenge())
                     assertEquals(473L, fresh.dayState(logged.date).waterMl)
-                    val next = fresh.prepareSync(account)
+                    val next = fresh.prepareSync(account).request
                     assertEquals(7L, next.lastServerSeq)
                     assertTrue(next.events.isEmpty())
                 }
