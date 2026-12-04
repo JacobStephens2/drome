@@ -1,5 +1,7 @@
 package day.drome.app
 
+import androidx.lifecycle.Lifecycle
+import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import day.drome.core.AccessTokenProvider
@@ -21,6 +23,12 @@ import java.nio.file.Files
 
 @RunWith(AndroidJUnit4::class)
 class NativeCoreSmokeTest {
+    @Test fun mainActivityLaunchesWithDefaultViewModelFactory() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            assertEquals(Lifecycle.State.RESUMED, scenario.state)
+        }
+    }
+
     @Test fun realSoOpensLogsProjectsAndExports() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = File(context.cacheDir, "native-smoke-${System.nanoTime()}.sqlite")
