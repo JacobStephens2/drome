@@ -68,6 +68,7 @@ import day.drome.app.health.ImportedWorkout
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import java.time.Instant
+import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
@@ -146,13 +147,13 @@ fun DromeApp(model: AppViewModel) {
 }
 
 @Composable
-internal fun OnboardingScreen(model: DromeActions) {
+internal fun OnboardingScreen(model: DromeActions, initialStartDate: LocalDate = LocalDate.now()) {
     var purist by remember { mutableStateOf(false) }
     var days by remember { mutableStateOf("75") }
     var waterOz by remember { mutableStateOf("128") }
     var book by remember { mutableStateOf("") }
     var diet by remember { mutableStateOf("") }
-    var startDate by remember { mutableStateOf(java.time.LocalDate.now().toString()) }
+    var startDate by remember { mutableStateOf(initialStartDate.toString()) }
     LazyColumn(contentPadding = PaddingValues(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Text("Build the streak you can stand behind.", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Black)
@@ -182,7 +183,7 @@ internal fun OnboardingScreen(model: DromeActions) {
                     model.createChallenge(
                         ChallengeDraft(
                             ruleset = if (purist) RulesetKind.PURIST else RulesetKind.FLEXIBLE,
-                            startDate = runCatching { java.time.LocalDate.parse(startDate).toString() }.getOrNull(),
+                            startDate = runCatching { LocalDate.parse(startDate).toString() }.getOrNull(),
                             lengthDays = days.toIntOrNull()?.coerceIn(1, 365) ?: 75,
                             initialWaterGoalMl = WaterUnits.millilitersFromOunces(waterOz.toDoubleOrNull() ?: 128.0),
                             dietDescription = diet,
