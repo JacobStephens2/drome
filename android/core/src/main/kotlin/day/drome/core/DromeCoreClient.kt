@@ -49,13 +49,5 @@ interface DromeCoreClient : AutoCloseable {
     suspend fun resetAllData()
 
     suspend fun prepareSync(context: String, limit: Int = 500): CoreSyncPreparation
-    suspend fun applySync(
-        context: String,
-        expectedResetEpoch: Long,
-        ackedUuids: List<String>,
-        remoteEvents: List<WireEvent>,
-        newServerSeq: Long,
-        configJson: String,
-        winnerChallengeId: String? = null,
-    ): CoreSyncApplication
+    suspend fun applySyncResponse(localContext: CoreSyncContext, response: CoreSyncResponse): CoreSyncResult
 }

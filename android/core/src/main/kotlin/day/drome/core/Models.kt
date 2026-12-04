@@ -14,7 +14,6 @@ typealias DromeException = day.drome.core.generated.DromeException
 typealias ExtraDef = day.drome.core.generated.ExtraDef
 typealias LocalInstant = day.drome.core.generated.LocalInstant
 typealias LogResult = day.drome.core.generated.LogResult
-typealias PullResult = day.drome.core.generated.PullResult
 typealias RevocableTask = day.drome.core.generated.RevocableTask
 typealias RevocableTasks = day.drome.core.generated.RevocableTasks
 typealias RulesetKind = day.drome.core.generated.RulesetKind
@@ -48,18 +47,26 @@ data class ChallengeDraft(
     val currentBook: String = "",
 )
 
+/** The local record returned by the store for a prepared exchange. */
+interface CoreSyncContext
+
 data class CoreSyncPreparation(
-    val resetEpoch: Long,
+    val localContext: CoreSyncContext,
     val deviceId: String,
-    val lastServerSeq: Long,
     val events: List<WireEvent>,
+    val lastServerSeq: Long,
     val configJson: String,
 )
 
-data class CoreSyncApplication(
-    val pull: PullResult,
-    val config: SyncOutcome,
+data class CoreSyncResponse(
+    val ackedUuids: List<String>,
+    val configJson: String,
+    val winnerChallengeId: String?,
+    val events: List<WireEvent>,
+    val newLastServerSeq: Long,
 )
+
+data class CoreSyncResult(val outcome: SyncOutcome, val inserted: UInt)
 
 object WaterUnits {
     const val MILLILITERS_PER_GALLON = 3_785L
