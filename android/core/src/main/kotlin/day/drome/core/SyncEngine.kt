@@ -54,16 +54,17 @@ class SyncEngine(
                 ),
                 token,
             )
-            val applied = core.applySync(
-                context = context,
-                expectedResetEpoch = prepared.resetEpoch,
-                ackedUuids = response.ackedUuids,
-                remoteEvents = response.events,
-                newServerSeq = response.newLastServerSeq,
-                configJson = response.configJson,
-                winnerChallengeId = response.conflict?.winnerChallengeId,
+            val applied = core.applySyncResponse(
+                localContext = prepared.localContext,
+                response = CoreSyncResponse(
+                    ackedUuids = response.ackedUuids,
+                    configJson = response.configJson,
+                    winnerChallengeId = response.conflict?.winnerChallengeId,
+                    events = response.events,
+                    newLastServerSeq = response.newLastServerSeq,
+                ),
             )
-            if (applied.pull.outcome == SyncOutcome.STALE_RESET || applied.config == SyncOutcome.STALE_RESET) {
+            if (applied.outcome == SyncOutcome.STALE_RESET) {
                 return@withLock false
             }
             rounds++

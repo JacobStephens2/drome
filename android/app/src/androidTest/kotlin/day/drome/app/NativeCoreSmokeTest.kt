@@ -2,15 +2,22 @@ package day.drome.app
 
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import day.drome.core.AccessTokenProvider
 import day.drome.core.ChallengeDraft
+import day.drome.core.DromeException
 import day.drome.core.LiveDromeCore
+import day.drome.core.SyncEngine
+import day.drome.core.SyncNetworkResponse
+import day.drome.core.SyncTransport
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.nio.file.Files
 
 @RunWith(AndroidJUnit4::class)
 class NativeCoreSmokeTest {
@@ -23,6 +30,46 @@ class NativeCoreSmokeTest {
             assertEquals(473, result.dayState.waterMl)
             assertNotNull(core.today())
             assertTrue(core.exportJson().contains("challenge"))
+        }
+    }
+
+    @Test fun emptyStoreAppliesConfigAndHistoryInOneResponse() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "native-sync-").toFile()
+        val account = "account:1"
+        try {
+            LiveDromeCore.open(directory.resolve("source.sqlite").absolutePath).use { source ->
+                val challenge = source.createChallenge(ChallengeDraft(currentBook = "Example book"))
+                val logged = source.logWater(473).dayState
+                val prepared = source.prepareSync(account)
+                LiveDromeCore.open(directory.resolve("fresh.sqlite").absolutePath).use { fresh ->
+                    assertNull(fresh.activeChallenge())
+                    var configJson = "malformed config"
+                    val engine = SyncEngine(
+                        fresh,
+                        SyncTransport { request, _ ->
+                            assertEquals(0L, request.lastServerSeq)
+                            assertTrue(request.events.isEmpty())
+                            SyncNetworkResponse(emptyList(), prepared.events, 7, false, configJson, null)
+                        },
+                        AccessTokenProvider { "test-token" },
+                    )
+
+                    assertTrue(runCatching { engine.syncNow(account) }.exceptionOrNull() is DromeException)
+                    assertEquals("Failed response advanced the pull cursor", 0L, fresh.prepareSync(account).lastServerSeq)
+                    assertNull(fresh.activeChallenge())
+
+                    configJson = prepared.configJson
+                    assertTrue(engine.syncNow(account))
+                    assertEquals(challenge, fresh.activeChallenge())
+                    assertEquals(473L, fresh.dayState(logged.date).waterMl)
+                    val next = fresh.prepareSync(account)
+                    assertEquals(7L, next.lastServerSeq)
+                    assertTrue(next.events.isEmpty())
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
         }
     }
 }
