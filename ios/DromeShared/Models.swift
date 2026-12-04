@@ -451,15 +451,20 @@ struct BackfilledDay: Sendable, Hashable, Codable {
 
 /// The local account and reset generation captured by the store.
 struct SyncContext: Sendable {
-    let context: String
+    let accountContext: String
     let resetEpoch: Int64
 }
 
 struct PreparedSync: Sendable {
     let localContext: SyncContext
+    let request: SyncRequest
+}
+
+/// The HTTP payload prepared from one store snapshot, with config as raw JSON.
+struct SyncRequest: Sendable {
     let deviceId: String
-    let events: [WireEvent]
     let lastServerSeq: Int64
+    let events: [WireEvent]
     let configJSON: String
 }
 

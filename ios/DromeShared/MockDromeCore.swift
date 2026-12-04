@@ -835,11 +835,13 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
     func prepareSync(context: String, limit: UInt32) throws -> PreparedSync {
         lock.lock(); defer { lock.unlock() }
         return PreparedSync(
-            localContext: SyncContext(context: context, resetEpoch: mockResetEpoch),
-            deviceId: "mock-device",
-            events: [],
-            lastServerSeq: mockLastServerSeq[context, default: 0],
-            configJSON: "{}"
+            localContext: SyncContext(accountContext: context, resetEpoch: mockResetEpoch),
+            request: SyncRequest(
+                deviceId: "mock-device",
+                lastServerSeq: mockLastServerSeq[context, default: 0],
+                events: [],
+                configJSON: "{}"
+            )
         )
     }
 
@@ -849,7 +851,7 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
     ) throws -> SyncOutcome {
         lock.lock(); defer { lock.unlock() }
         guard localContext.resetEpoch == mockResetEpoch else { return .staleReset }
-        let context = localContext.context
+        let context = localContext.accountContext
         mockLastServerSeq[context] = max(mockLastServerSeq[context, default: 0], response.newLastServerSeq)
         return .applied
     }

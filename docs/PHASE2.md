@@ -54,9 +54,10 @@ projections never sync, they recompute.
 - **Reset epoch**. `reset_all_data` increments the single-row `sync_epoch`
   generation in the same transaction as the wipe. If it ran after preparation,
   `apply_sync_response` returns `StaleReset` before any response writes, including
-  conflict winner adoption. The app discards the stale response and prepares
-  another round-trip at cursor 0 to recover the account's history. The epoch and
-  context remain on the device. The HTTP request and response fields are unchanged.
+  conflict winner adoption. The next round-trip starts at cursor 0 and can
+  recover the account's history. The iOS sync engine schedules a fresh round-trip
+  when it receives `StaleReset`. The epoch and context remain on the device.
+  The HTTP request and response fields are unchanged.
 - Water totals, task states, runs: correct by construction — events merge additively,
   order-independent up to per-day recompute; per-event `logged_at`/`effective_date`
   travel with the event so attribution is identical on every device.
@@ -76,13 +77,13 @@ projections never sync, they recompute.
   Once the winner is active, its slots merge by LWW so a delayed conflict
   response preserves newer edits.
   Loser events stay owned by the archived challenge ID. Projections and server
-  pulls use the active challenge's events. The client surfaces this honestly
+  pulls use the active challenge's events. iOS surfaces the adoption
   ("This phone's challenge was archived — your account already has one").
 - **Photos never sync in Phase 2**: the `photo_done` event syncs WITHOUT `photo_ref`
   (stripped client-side before push; refs are meaningless off-device). Opt-in encrypted
   photo sync is a later, separate design.
-- Sync is opportunistic (foreground + after logs, debounced). After an applied
-  response, the app refreshes local projections even when only config changed.
+- On iOS, sync is opportunistic (foreground + after logs, debounced). After an
+  applied response, the app refreshes local projections even when only config changed.
   It schedules another round-trip after conflict adoption, a full push batch,
   or a response indicating more events to pull. The local store is the source
   of truth, and the app is fully functional signed-out (accounts are opt-in for

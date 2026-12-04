@@ -88,17 +88,7 @@ enum DromeAPIError: Error, Equatable {
     }
 }
 
-// MARK: - SyncEngine-facing request / response
-
-/// One sync round-trip's payload, in core-facade terms: the pending events and
-/// the config block as raw JSON from `prepareSync`.
-struct SyncRequest {
-    var deviceId: String
-    var lastServerSeq: Int64
-    var events: [WireEvent]
-    /// The prepared config block JSON.
-    var configJSON: String
-}
+// MARK: - SyncEngine-facing response
 
 struct SyncResponse {
     var ackedUuids: [String]

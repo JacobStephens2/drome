@@ -207,15 +207,7 @@ final class SyncEngine {
 
     private func roundTrip(accessToken: String) async throws -> RoundTripOutcome {
         let prepared = try client.prepareSync(context: context, limit: pushBatchLimit)
-        let response = try await api.sync(
-            SyncRequest(
-                deviceId: prepared.deviceId,
-                lastServerSeq: prepared.lastServerSeq,
-                events: prepared.events,
-                configJSON: prepared.configJSON
-            ),
-            accessToken: accessToken
-        )
+        let response = try await api.sync(prepared.request, accessToken: accessToken)
         let outcome = try client.applySyncResponse(
             localContext: prepared.localContext,
             response: SyncResponseChanges(
@@ -230,7 +222,7 @@ final class SyncEngine {
 
         return .completed(
             conflict: response.activeChallengeConflict != nil,
-            moreToPush: prepared.events.count >= Int(pushBatchLimit),
+            moreToPush: prepared.request.events.count >= Int(pushBatchLimit),
             moreToPull: response.moreToPull
         )
     }

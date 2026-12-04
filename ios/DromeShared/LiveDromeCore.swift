@@ -365,13 +365,15 @@ final class LiveDromeCore: DromeCoreClient, @unchecked Sendable {
         let prepared = try call { try store.prepareSync(context: context, limit: limit) }
         return PreparedSync(
             localContext: SyncContext(
-                context: prepared.localContext.context,
+                accountContext: prepared.localContext.context,
                 resetEpoch: prepared.localContext.resetEpoch
             ),
-            deviceId: prepared.deviceId,
-            events: prepared.events.map(Self.wireEvent),
-            lastServerSeq: prepared.lastServerSeq,
-            configJSON: prepared.configJson
+            request: SyncRequest(
+                deviceId: prepared.deviceId,
+                lastServerSeq: prepared.lastServerSeq,
+                events: prepared.events.map(Self.wireEvent),
+                configJSON: prepared.configJson
+            )
         )
     }
 
@@ -382,7 +384,7 @@ final class LiveDromeCore: DromeCoreClient, @unchecked Sendable {
         let result = try call {
             try store.applySyncResponse(
                 localContext: UniSyncContext(
-                    context: localContext.context,
+                    context: localContext.accountContext,
                     resetEpoch: localContext.resetEpoch
                 ),
                 response: UniSyncResponseChanges(
