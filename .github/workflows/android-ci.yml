@@ -34,6 +34,7 @@ jobs:
         with:
           ndk-version: r28c
           local-cache: true
+          link-to-sdk: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android

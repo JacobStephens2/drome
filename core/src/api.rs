@@ -1011,10 +1011,10 @@ impl DromeStore {
                 continue;
             }
             match &kind {
-                RevocableTask::Extra { id } => {
-                    if &e.payload_as::<events::ExtraDonePayload>()?.extra_id != id {
-                        continue;
-                    }
+                RevocableTask::Extra { id }
+                    if &e.payload_as::<events::ExtraDonePayload>()?.extra_id != id =>
+                {
+                    continue;
                 }
                 RevocableTask::Photo => {
                     if let Some(r) = e.payload_as::<events::PhotoDonePayload>()?.photo_ref {
@@ -1479,10 +1479,9 @@ impl DromeStore {
         // Bump the reset generation in the SAME transaction as the wipe (the
         // sync_epoch row is deliberately NOT among the DELETEs above — it must
         // outlive the wipe). Any sync round-trip that captured the old epoch
-        // now finds its tail writes stale: set_last_server_seq /
-        // apply_pull_batch / ack_pushed / apply_remote_config become no-ops,
-        // so a stale round-trip can never resurrect the pre-reset pull cursor
-        // and strand the account's server-held history (docs/PHASE2.md).
+        // now finds its response stale. The epoch-gated sync operations
+        // cannot resurrect the pre-reset pull cursor and strand server-held
+        // history (docs/PHASE2.md).
         sync::bump_reset_epoch(&tx)?;
         tx.execute_batch(db::APPEND_ONLY_TRIGGERS_SQL)?;
         tx.commit()?;
@@ -1496,6 +1495,64 @@ impl DromeStore {
     // identifier (the server account id) so a device that signs into two
     // accounts keeps independent push/pull cursors. Sync is idempotent event
     // exchange; the projections never sync and recompute on every read.
+
+    /// Prepare the request fields and local context from one SQLite snapshot.
+    /// The event batch is capped at `limit`. The transaction can mint this
+    /// store's device ID on first use. Only `local_context` stays on-device.
+    pub fn prepare_sync(
+        &self,
+        context: String,
+        limit: u32,
+    ) -> Result<sync::PreparedSync, DromeError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prepared = sync::PreparedSync {
+            device_id: sync::ensure_device_id(&tx)?,
+            events: sync::pending_events(&tx, &context, limit)?,
+            last_server_seq: sync::get_last_server_seq(&tx, &context)?,
+            config_json: serde_json::to_string(&sync::export_config_block(&tx)?)?,
+            local_context: sync::SyncContext {
+                context,
+                reset_epoch: sync::current_reset_epoch(&tx)?,
+            },
+        };
+        tx.commit()?;
+        Ok(prepared)
+    }
+
+    /// Apply the response using the local context returned by `prepare_sync`.
+    /// A reset invalidates the response. All writes commit together so an
+    /// error leaves the response safe to retry with the same context.
+    pub fn apply_sync_response(
+        &self,
+        local_context: sync::SyncContext,
+        response: sync::SyncResponseChanges,
+    ) -> Result<sync::PullResult, DromeError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if sync::reset_gate(&tx, local_context.reset_epoch)? == sync::SyncOutcome::StaleReset {
+            return Ok(sync::PullResult {
+                outcome: sync::SyncOutcome::StaleReset,
+                inserted: 0,
+            });
+        }
+
+        let context = &local_context.context;
+        let config: sync::ConfigBlock = serde_json::from_str(&response.config_json)?;
+        sync::ack_pushed(&tx, context, &response.acked_uuids)?;
+        if let Some(winner_id) = &response.winner_challenge_id {
+            sync::apply_sync_conflict(&tx, &config, winner_id)?;
+        } else {
+            sync::apply_remote_config_block(&tx, &config)?;
+        }
+        let inserted = sync::apply_remote_events(&tx, &response.events)?;
+        sync::advance_last_server_seq(&tx, context, response.new_last_server_seq)?;
+        tx.commit()?;
+        Ok(sync::PullResult {
+            outcome: sync::SyncOutcome::Applied,
+            inserted,
+        })
+    }
 
     /// This store's stable device id (the config-LWW tiebreak; also sent with
     /// sync requests so the server can label event provenance). Minted once
