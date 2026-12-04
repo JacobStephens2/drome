@@ -325,6 +325,80 @@ fn second_connection_reset_invalidates_ordinary_and_conflict_responses() {
     );
 }
 
+#[test]
+fn a_losing_challenges_preset_stamp_cannot_mask_a_winner_slot() {
+    let day = "2026-07-04";
+    let (_winner_dir, winner) = store_a();
+    let (_loser_dir, loser) = store_a();
+    let winner_id = winner.active_challenge().unwrap().unwrap().id;
+    let preset = drome_core::ContainerPreset {
+        id: "winner-bottle".into(),
+        name: "Winner bottle".into(),
+        ml: 400,
+        sort_order: 0,
+    };
+    winner
+        .update_presets(vec![preset.clone()], at(day, 10, 0))
+        .unwrap();
+    loser.update_presets(vec![], at(day, 12, 0)).unwrap();
+
+    let complete = winner.prepare_sync(CTX.into(), 0).unwrap().config_json;
+    let mut partial: drome_core::ConfigBlock = serde_json::from_str(&complete).unwrap();
+    partial.presets = None;
+
+    let first = loser.prepare_sync(CTX.into(), 0).unwrap();
+    let second = loser.prepare_sync(CTX.into(), 0).unwrap();
+    let partial_response = SyncResponseChanges {
+        acked_uuids: vec![],
+        config_json: serde_json::to_string(&partial).unwrap(),
+        winner_challenge_id: Some(winner_id),
+        events: vec![],
+        new_last_server_seq: 0,
+    };
+    loser
+        .apply_sync_response(first.local_context, partial_response.clone())
+        .unwrap();
+    loser
+        .apply_sync_response(
+            second.local_context,
+            SyncResponseChanges {
+                config_json: complete,
+                ..partial_response
+            },
+        )
+        .unwrap();
+
+    assert_eq!(loser.container_presets().unwrap(), vec![preset]);
+}
+
+#[test]
+fn incomplete_conflict_does_not_commit_response() {
+    let (_loser_dir, loser) = store_a();
+    let local_event = loser.log_water(300, at("2026-07-04", 10, 0), None).unwrap();
+    let before = loser.prepare_sync(CTX.into(), 10).unwrap();
+
+    let (_winner_dir, winner) = store_a();
+    let winner_id = winner.active_challenge().unwrap().unwrap().id;
+    winner
+        .log_water(500, at("2026-07-04", 11, 0), None)
+        .unwrap();
+    let remote = winner.prepare_sync(CTX.into(), 10).unwrap();
+
+    let result = loser.apply_sync_response(
+        before.local_context.clone(),
+        SyncResponseChanges {
+            acked_uuids: vec![local_event.event_uuid],
+            config_json: "{}".into(),
+            winner_challenge_id: Some(winner_id),
+            events: remote.events,
+            new_last_server_seq: 2,
+        },
+    );
+
+    assert!(result.is_err());
+    assert_eq!(loser.prepare_sync(CTX.into(), 10).unwrap(), before);
+}
+
 /// Server-less one-way sync: push A's config + pending events into B, then
 /// ack A locally (as a real server would after accepting them).
 fn push(from: &DromeStore, to: &DromeStore) -> Vec<WireEvent> {

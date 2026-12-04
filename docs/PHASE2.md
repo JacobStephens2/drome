@@ -64,6 +64,9 @@ projections never sync, they recompute.
   client passes the winner ID to `apply_sync_response`, which archives the local
   loser and adopts the winner **regardless of the config LWW stamp**. This lets a
   device whose own challenge was created later converge on the server's winner.
+  Adoption discards the loser's config stamps so an omitted slot can still
+  receive the winner's config on a later sync. If the winner cannot be made
+  active, the response rolls back.
   Once the winner is active, its slots merge by LWW so a delayed conflict
   response preserves newer edits.
   Loser events stay owned by the archived challenge ID. Projections and server

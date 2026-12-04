@@ -191,7 +191,7 @@ pub fn validate_wire_event(e: &WireEvent) -> Result<()> {
 /// Validates a synced challenge config slot against the SAME bounds
 /// `create_challenge`/import enforce (start_date parses; length/cutoff/waking/
 /// goal in range). The client already runs this on apply
-/// (`apply_challenge_slot_inner`); the SERVER runs it on sync ingest too, so a
+/// (`apply_challenge_slot`); the SERVER runs it on sync ingest too, so a
 /// malformed challenge config can never be stored. This matters beyond storage
 /// hygiene: the group-presence projection reads the server's stored challenge
 /// config, and an unparseable `start_date` would fault `Projection::build`,
@@ -479,16 +479,7 @@ pub(crate) fn export_config_block(conn: &Connection) -> Result<ConfigBlock> {
 /// never seen are skipped (they retry on a later sync, after the challenge
 /// arrives). Caller must hold a write transaction.
 pub(crate) fn apply_remote_config_block(conn: &Connection, block: &ConfigBlock) -> Result<()> {
-    if let Some(slot) = &block.challenge {
-        apply_challenge_slot(conn, slot)?;
-    }
-    if let Some(slot) = &block.presets {
-        apply_presets_slot(conn, slot)?;
-    }
-    if let Some(slot) = &block.extras {
-        apply_extras_slot(conn, slot)?;
-    }
-    Ok(())
+    apply_config_slots(conn, block, ConfigMerge::AllSlots)
 }
 
 /// Force a transition to the server's winner. Once it is active, merge its
@@ -499,10 +490,19 @@ pub(crate) fn apply_sync_conflict(
     winner_id: &str,
 ) -> Result<()> {
     if crate::api::load_active_challenge(conn)?.is_some_and(|active| active.id == winner_id) {
-        apply_winner_slots(conn, block, winner_id, false)
+        apply_config_slots(conn, block, ConfigMerge::ActiveWinner(winner_id))?;
     } else {
-        adopt_active_challenge(conn, block, winner_id)
+        // Stamps describe the active challenge. Clear the loser's stamps so
+        // omitted winner slots can accept their own updates later.
+        conn.execute("DELETE FROM config_meta", [])?;
+        adopt_active_challenge(conn, block, winner_id)?;
     }
+    if crate::api::load_active_challenge(conn)?.is_none_or(|active| active.id != winner_id) {
+        return Err(DromeError::InvalidArgument(format!(
+            "sync response could not activate winner challenge {winner_id}"
+        )));
+    }
+    Ok(())
 }
 
 /// Force-adopt the server-declared winner of a one-active-challenge conflict
@@ -520,7 +520,7 @@ pub(crate) fn adopt_active_challenge(
     winner_id: &str,
 ) -> Result<()> {
     validate_wire_id(winner_id, "winner challenge id")?;
-    apply_winner_slots(conn, block, winner_id, true)?;
+    apply_config_slots(conn, block, ConfigMerge::AdoptWinner(winner_id))?;
     // Belt-and-suspenders: only once the winner row is actually present locally,
     // make it the sole active challenge (covers a response that named a winner
     // this store already holds but did not re-send the challenge slot). Guarded
@@ -538,33 +538,44 @@ pub(crate) fn adopt_active_challenge(
     Ok(())
 }
 
-fn apply_winner_slots(
+enum ConfigMerge<'a> {
+    AllSlots,
+    ActiveWinner(&'a str),
+    AdoptWinner(&'a str),
+}
+
+fn apply_config_slots(
     conn: &Connection,
     block: &ConfigBlock,
-    winner_id: &str,
-    force: bool,
+    merge: ConfigMerge<'_>,
 ) -> Result<()> {
+    let (winner_id, force) = match merge {
+        ConfigMerge::AllSlots => (None, false),
+        ConfigMerge::ActiveWinner(id) => (Some(id), false),
+        ConfigMerge::AdoptWinner(id) => (Some(id), true),
+    };
+    let accepts_challenge = |id: &str| winner_id.is_none_or(|winner| winner == id);
     // Apply challenge settings first so the other slots can reference it.
     if let Some(slot) = block
         .challenge
         .as_ref()
-        .filter(|slot| slot.challenge.id == winner_id)
+        .filter(|slot| accepts_challenge(&slot.challenge.id))
     {
-        apply_challenge_slot_inner(conn, slot, force)?;
+        apply_challenge_slot(conn, slot, force)?;
     }
     if let Some(slot) = block
         .presets
         .as_ref()
-        .filter(|slot| slot.challenge_id == winner_id)
+        .filter(|slot| accepts_challenge(&slot.challenge_id))
     {
-        apply_presets_slot_inner(conn, slot, force)?;
+        apply_presets_slot(conn, slot, force)?;
     }
     if let Some(slot) = block
         .extras
         .as_ref()
-        .filter(|slot| slot.challenge_id == winner_id)
+        .filter(|slot| accepts_challenge(&slot.challenge_id))
     {
-        apply_extras_slot_inner(conn, slot, force)?;
+        apply_extras_slot(conn, slot, force)?;
     }
     Ok(())
 }
@@ -577,19 +588,11 @@ fn remote_wins(conn: &Connection, slot: &str, updated_at: i64, device_id: &str) 
     ))
 }
 
-fn apply_challenge_slot(conn: &Connection, slot: &ConfigChallengeSlot) -> Result<()> {
-    apply_challenge_slot_inner(conn, slot, false)
-}
-
 /// `force = true` bypasses the LWW gate — used only when adopting the
 /// server-declared winner of a one-active-challenge conflict, whose stamp may
 /// be OLDER than the loser's local one (docs/PHASE2.md: the loser must pull the
 /// winner regardless).
-fn apply_challenge_slot_inner(
-    conn: &Connection,
-    slot: &ConfigChallengeSlot,
-    force: bool,
-) -> Result<()> {
+fn apply_challenge_slot(conn: &Connection, slot: &ConfigChallengeSlot, force: bool) -> Result<()> {
     validate_wire_id(&slot.device_id, "device id")?;
     if !force && !remote_wins(conn, SLOT_CHALLENGE, slot.updated_at_epoch, &slot.device_id)? {
         return Ok(());
@@ -649,15 +652,7 @@ fn apply_challenge_slot_inner(
     set_slot_meta(conn, SLOT_CHALLENGE, slot.updated_at_epoch, &slot.device_id)
 }
 
-fn apply_presets_slot(conn: &Connection, slot: &ConfigPresetsSlot) -> Result<()> {
-    apply_presets_slot_inner(conn, slot, false)
-}
-
-fn apply_presets_slot_inner(
-    conn: &Connection,
-    slot: &ConfigPresetsSlot,
-    force: bool,
-) -> Result<()> {
+fn apply_presets_slot(conn: &Connection, slot: &ConfigPresetsSlot, force: bool) -> Result<()> {
     validate_wire_id(&slot.device_id, "device id")?;
     if !force && !remote_wins(conn, SLOT_PRESETS, slot.updated_at_epoch, &slot.device_id)? {
         return Ok(());
@@ -692,11 +687,7 @@ fn apply_presets_slot_inner(
     set_slot_meta(conn, SLOT_PRESETS, slot.updated_at_epoch, &slot.device_id)
 }
 
-fn apply_extras_slot(conn: &Connection, slot: &ConfigExtrasSlot) -> Result<()> {
-    apply_extras_slot_inner(conn, slot, false)
-}
-
-fn apply_extras_slot_inner(conn: &Connection, slot: &ConfigExtrasSlot, force: bool) -> Result<()> {
+fn apply_extras_slot(conn: &Connection, slot: &ConfigExtrasSlot, force: bool) -> Result<()> {
     validate_wire_id(&slot.device_id, "device id")?;
     if !force && !remote_wins(conn, SLOT_EXTRAS, slot.updated_at_epoch, &slot.device_id)? {
         return Ok(());
