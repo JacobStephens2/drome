@@ -2383,36 +2383,13 @@ async fn link_code_requires_the_authenticating_session_be_recent() {
     let clock: Clock = Arc::new(move || secs_read.load(Ordering::SeqCst));
     let srv = test_server_email(true, clock, recorder);
 
-    let (status, older) = json_request(
-        &srv.app,
-        "POST",
-        "/v1/auth/apple",
-        None,
-        json!({ "identity_token": valid_token("link-window-user") }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "older sign-in failed: {older}");
-    let older_access = older["access_token"]
-        .as_str()
-        .expect("older access token")
-        .to_owned();
+    let (older_access, older_account_id) = auth_account(&srv.app, "link-window-user").await;
 
     // Eleven minutes later the first session is outside the ten-minute window.
     secs.store(1_700_000_000 + 11 * 60, Ordering::SeqCst);
 
-    let (status, newer) = json_request(
-        &srv.app,
-        "POST",
-        "/v1/auth/apple",
-        None,
-        json!({ "identity_token": valid_token("link-window-user") }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "newer sign-in failed: {newer}");
-    let newer_access = newer["access_token"]
-        .as_str()
-        .expect("newer access token")
-        .to_owned();
+    let (newer_access, newer_account_id) = auth_account(&srv.app, "link-window-user").await;
+    assert_eq!(older_account_id, newer_account_id);
 
     let (status, denied) = json_request(
         &srv.app,
