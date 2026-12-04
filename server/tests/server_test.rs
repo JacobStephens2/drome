@@ -691,9 +691,8 @@ async fn replay_of_the_same_batch_is_a_no_op() {
     log_mixed_day(&a.store);
 
     // Capture A's first pending batch BEFORE syncing.
-    let device_id = a.store.device_id().unwrap();
-    let batch = a.store.pending_events(CTX.into(), 10_000).unwrap();
-    let config: Value = serde_json::from_str(&a.store.export_config_state().unwrap()).unwrap();
+    let prepared = a.store.prepare_sync(CTX.into(), 10_000).unwrap();
+    let config: Value = serde_json::from_str(&prepared.config_json).unwrap();
     sync(&srv.app, &token, &a.store).await;
 
     let count_after_first: i64 = {
@@ -701,14 +700,14 @@ async fn replay_of_the_same_batch_is_a_no_op() {
         conn.query_row("SELECT COUNT(*) FROM event", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(count_after_first as usize, batch.len());
+    assert_eq!(count_after_first as usize, prepared.events.len());
 
     // Re-push the exact same batch: the server dedups by uuid — all acked, no
     // new rows inserted.
     let body = json!({
-        "device_id": device_id,
-        "last_server_seq": 0,
-        "events": serde_json::to_value(&batch).unwrap(),
+        "device_id": prepared.device_id,
+        "last_server_seq": prepared.last_server_seq,
+        "events": prepared.events,
         "config": config,
     });
     let (status, resp) = json_request(&srv.app, "POST", "/v1/sync", Some(&token), body).await;
@@ -716,7 +715,7 @@ async fn replay_of_the_same_batch_is_a_no_op() {
     let acked: Vec<String> = serde_json::from_value(resp["acked_uuids"].clone()).unwrap();
     assert_eq!(
         acked.len(),
-        batch.len(),
+        prepared.events.len(),
         "every replayed uuid is still acked"
     );
 
@@ -946,8 +945,9 @@ async fn reset_device_recovers_its_own_history() {
     assert!(a.store.active_challenge().unwrap().is_none());
     assert_eq!(
         a.store
-            .pending_events(CTX.into(), 10_000)
+            .prepare_sync(CTX.into(), 10_000)
             .expect("pending")
+            .events
             .len(),
         0,
         "reset leaves an empty local log"
@@ -2027,8 +2027,8 @@ async fn sync_rejects_malformed_challenge_config() {
     c.store
         .create_challenge(challenge_cfg("2026-06-21", at("2026-07-04", 9, 0)))
         .expect("create");
-    let mut config: Value =
-        serde_json::from_str(&c.store.export_config_state().expect("cfg")).expect("cfg json");
+    let prepared = c.store.prepare_sync(CTX.into(), 0).unwrap();
+    let mut config: Value = serde_json::from_str(&prepared.config_json).expect("cfg json");
     config["challenge"]["challenge"]["start_date"] = json!("NOT-A-REAL-DATE");
 
     let (status, _b) = json_request(

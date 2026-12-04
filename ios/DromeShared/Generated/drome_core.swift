@@ -617,84 +617,14 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 public protocol DromeStoreProtocol: AnyObject, Sendable {
     
-    /**
-     * Advances `context`'s push watermark past every acked uuid this store
-     * holds (the new `synced_through` is the max of their local rowids, never
-     * moving backwards). Unknown uuids are ignored.
-     *
-     * `expected_reset_epoch` is the reset generation the round-trip captured
-     * at its start (from `current_reset_epoch`). If a `reset_all_data` ran
-     * since, this is a stale in-flight write: it NO-OPs and returns
-     * `StaleReset` (not an error), so a re-minted post-reset store's
-     * watermark is never dragged forward by a round-trip the reset invalidated
-     * (docs/PHASE2.md, sync/reset epoch invariant).
-     */
-    func ackPushed(context: String, uuids: [String], expectedResetEpoch: Int64) throws  -> SyncOutcome
-    
     func activeChallenge() throws  -> UniChallenge?
-    
-    /**
-     * Adopt the server-declared winner of a one-active-challenge conflict.
-     * Call this INSTEAD of `apply_remote_config` when a sync response carries
-     * `active_challenge_conflict`: `block_json` is that response's `config`
-     * (the winner's slots) and `winner_challenge_id` its
-     * `winner_challenge_id`. Unlike the LWW merge, this force-adopts the
-     * winner's challenge/presets/extras even when the loser's local challenge
-     * stamp is newer, and archives the loser locally — without it a loser
-     * whose challenge was created later keeps its own active challenge forever
-     * (a permanent split-brain the server cannot resolve). Idempotent.
-     */
-    func adoptActiveChallenge(blockJson: String, winnerChallengeId: String) throws 
-    
-    /**
-     * Applies a pulled batch AND advances `context`'s pull cursor in ONE
-     * transaction, returning the number of events inserted. Prefer this over
-     * separate `apply_remote_events` + `set_last_server_seq` calls: it makes
-     * crash-safety a property of the CORE, not of client call ordering. If the
-     * cursor were advanced in its own transaction, a crash between the two
-     * calls could leave the cursor PAST events that were never durably applied
-     * — the next pull would start after them and silently drop them. Bundling
-     * both writes means the cursor can never outrun the applied events.
-     *
-     * `expected_reset_epoch` is the reset generation captured at the round-
-     * trip's start. When a `reset_all_data` ran since, the WHOLE batch is
-     * dropped — neither the events nor the cursor advance land — and the call
-     * returns `{ StaleReset, inserted: 0 }`. This is the invariant that closes
-     * the reset/sync data-loss race: a re-minted post-reset store re-pulls its
-     * history from `server_seq > 0` on the next clean sync, and no stale tail
-     * can silently push the cursor past it (docs/PHASE2.md).
-     */
-    func applyPullBatch(context: String, events: [UniWireEvent], newLastServerSeq: Int64, expectedResetEpoch: Int64) throws  -> PullResult
-    
-    /**
-     * Merges a remote config block (JSON from `export_config_state`) per-slot
-     * last-writer-wins on `(updated_at, device_id)`. A winning slot replaces
-     * the local config wholesale and adopts the remote stamp so the merge
-     * converges. Slots for a challenge this store has not seen are skipped
-     * (they land on a later sync, after the challenge arrives).
-     *
-     * `expected_reset_epoch` is the reset generation captured at the round-
-     * trip's start. A stale block (a `reset_all_data` ran since) NO-OPs and
-     * returns `StaleReset` rather than re-materializing the wiped challenge
-     * config on a store the user just started over (docs/PHASE2.md).
-     */
-    func applyRemoteConfig(blockJson: String, expectedResetEpoch: Int64) throws  -> SyncOutcome
-    
-    /**
-     * Idempotent upsert of pulled events: uuids already present (including
-     * revoked ones) are skipped, so replays and self-echoes are no-ops.
-     * Inserted rows are marked remote-origin so `pending_events` never pushes
-     * them back. The whole batch validates first and applies atomically.
-     * Returns the number of events actually inserted.
-     */
-    func applyRemoteEvents(events: [UniWireEvent]) throws  -> UInt32
     
     /**
      * Apply the response using the local context returned by `prepare_sync`.
      * A reset invalidates the response. All writes commit together so an
      * error leaves the response safe to retry with the same context.
      */
-    func applySyncResponse(localContext: SyncContext, response: SyncResponseChanges) throws  -> PullResult
+    func applySyncResponse(localContext: UniSyncContext, response: UniSyncResponseChanges) throws  -> PullResult
     
     /**
      * Inserts one `day_backfilled` event per day, all in a single transaction.
@@ -711,32 +641,7 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
     
     func createChallenge(cfg: UniNewChallenge) throws  -> UniChallenge
     
-    /**
-     * This store's current reset generation (docs/PHASE2.md, sync/reset epoch
-     * invariant). The SyncEngine reads this ONCE at the start of a sync
-     * round-trip and passes it back into every cursor-or-state-mutating tail
-     * write (`ack_pushed`, `apply_remote_config`, `set_last_server_seq`,
-     * `apply_pull_batch`); a `reset_all_data` between the capture and the tail
-     * bumps the epoch, so those writes NO-OP (return `StaleReset`) instead of
-     * resurrecting pre-reset sync state. A never-reset store reads 0.
-     */
-    func currentResetEpoch() throws  -> Int64
-    
     func dayState(date: String, now: LocalInstant) throws  -> UniDayState
-    
-    /**
-     * This store's stable device id (the config-LWW tiebreak; also sent with
-     * sync requests so the server can label event provenance). Minted once
-     * and persisted on first use.
-     */
-    func deviceId() throws  -> String
-    
-    /**
-     * This store's current config block (challenge settings, presets, extras)
-     * with per-slot LWW stamps, as JSON — the `config` half of a sync
-     * round-trip. Empty (`{}`) when no challenge is active.
-     */
-    func exportConfigState() throws  -> String
     
     func exportCsv(now: LocalInstant) throws  -> String
     
@@ -751,12 +656,6 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
      * log, never read from the snapshot.
      */
     func importJson(snapshot: String) throws 
-    
-    /**
-     * `context`'s pull cursor (the highest `server_seq` this store has
-     * applied). 0 when the context has never pulled.
-     */
-    func lastServerSeq(context: String) throws  -> Int64
     
     func logDietOk(now: LocalInstant, effectiveDate: String?) throws  -> UniLogResult
     
@@ -794,19 +693,11 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
     func logWorkout(durationMin: UInt32, outdoor: Bool, note: String?, startedAt: LocalInstant?, now: LocalInstant, effectiveDate: String?) throws  -> UniLogResult
     
     /**
-     * Local events past `context`'s `synced_through` watermark, oldest first,
-     * capped at `limit`, serialized for the wire. Remote-origin events are
-     * never returned (they came FROM the server); `photo_done` payloads have
-     * `photo_ref` stripped at this boundary (the local rows keep theirs).
-     */
-    func pendingEvents(context: String, limit: UInt32) throws  -> [UniWireEvent]
-    
-    /**
      * Prepare the request fields and local context from one SQLite snapshot.
      * The event batch is capped at `limit`. The transaction can mint this
      * store's device ID on first use. Only `local_context` stays on-device.
      */
-    func prepareSync(context: String, limit: UInt32) throws  -> PreparedSync
+    func prepareSync(context: String, limit: UInt32) throws  -> UniPreparedSync
     
     /**
      * Wipes EVERYTHING — challenge, events, container presets, extra defs —
@@ -883,18 +774,6 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
      * `now` stamps the extras config-LWW slot (docs/PHASE2.md).
      */
     func setExtraEnabled(extraId: String, enabled: Bool, now: LocalInstant) throws 
-    
-    /**
-     * Advances `context`'s pull cursor after applying a pull batch.
-     *
-     * `expected_reset_epoch` is the reset generation captured at the round-
-     * trip's start; a stale advance (a `reset_all_data` ran since) NO-OPs and
-     * returns `StaleReset`. This is the exact write the data-loss race turned
-     * on: without the gate, a stale round-trip re-created `sync_state` with a
-     * pre-reset `last_server_seq`, so later clean pulls (`server_seq > cursor`)
-     * skipped the account's own re-pullable history forever (docs/PHASE2.md).
-     */
-    func setLastServerSeq(context: String, seq: Int64, expectedResetEpoch: Int64) throws  -> SyncOutcome
     
     /**
      * Edit the challenge's start date after the fact — e.g. the user picked
@@ -1012,30 +891,6 @@ public static func `open`(dbPath: String)throws  -> DromeStore  {
     
 
     
-    /**
-     * Advances `context`'s push watermark past every acked uuid this store
-     * holds (the new `synced_through` is the max of their local rowids, never
-     * moving backwards). Unknown uuids are ignored.
-     *
-     * `expected_reset_epoch` is the reset generation the round-trip captured
-     * at its start (from `current_reset_epoch`). If a `reset_all_data` ran
-     * since, this is a stale in-flight write: it NO-OPs and returns
-     * `StaleReset` (not an error), so a re-minted post-reset store's
-     * watermark is never dragged forward by a round-trip the reset invalidated
-     * (docs/PHASE2.md, sync/reset epoch invariant).
-     */
-open func ackPushed(context: String, uuids: [String], expectedResetEpoch: Int64)throws  -> SyncOutcome  {
-    return try  FfiConverterTypeSyncOutcome_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_ack_pushed(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(context),
-        FfiConverterSequenceString.lower(uuids),
-        FfiConverterInt64.lower(expectedResetEpoch),uniffiCallStatus
-    )
-})
-}
-    
 open func activeChallenge()throws  -> UniChallenge?  {
     return try  FfiConverterOptionTypeUniChallenge.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
         uniffiCallStatus in
@@ -1046,109 +901,17 @@ open func activeChallenge()throws  -> UniChallenge?  {
 }
     
     /**
-     * Adopt the server-declared winner of a one-active-challenge conflict.
-     * Call this INSTEAD of `apply_remote_config` when a sync response carries
-     * `active_challenge_conflict`: `block_json` is that response's `config`
-     * (the winner's slots) and `winner_challenge_id` its
-     * `winner_challenge_id`. Unlike the LWW merge, this force-adopts the
-     * winner's challenge/presets/extras even when the loser's local challenge
-     * stamp is newer, and archives the loser locally — without it a loser
-     * whose challenge was created later keeps its own active challenge forever
-     * (a permanent split-brain the server cannot resolve). Idempotent.
-     */
-open func adoptActiveChallenge(blockJson: String, winnerChallengeId: String)throws   {try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_adopt_active_challenge(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(blockJson),
-        FfiConverterString.lower(winnerChallengeId),uniffiCallStatus
-    )
-}
-}
-    
-    /**
-     * Applies a pulled batch AND advances `context`'s pull cursor in ONE
-     * transaction, returning the number of events inserted. Prefer this over
-     * separate `apply_remote_events` + `set_last_server_seq` calls: it makes
-     * crash-safety a property of the CORE, not of client call ordering. If the
-     * cursor were advanced in its own transaction, a crash between the two
-     * calls could leave the cursor PAST events that were never durably applied
-     * — the next pull would start after them and silently drop them. Bundling
-     * both writes means the cursor can never outrun the applied events.
-     *
-     * `expected_reset_epoch` is the reset generation captured at the round-
-     * trip's start. When a `reset_all_data` ran since, the WHOLE batch is
-     * dropped — neither the events nor the cursor advance land — and the call
-     * returns `{ StaleReset, inserted: 0 }`. This is the invariant that closes
-     * the reset/sync data-loss race: a re-minted post-reset store re-pulls its
-     * history from `server_seq > 0` on the next clean sync, and no stale tail
-     * can silently push the cursor past it (docs/PHASE2.md).
-     */
-open func applyPullBatch(context: String, events: [UniWireEvent], newLastServerSeq: Int64, expectedResetEpoch: Int64)throws  -> PullResult  {
-    return try  FfiConverterTypePullResult_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_apply_pull_batch(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(context),
-        FfiConverterSequenceTypeUniWireEvent.lower(events),
-        FfiConverterInt64.lower(newLastServerSeq),
-        FfiConverterInt64.lower(expectedResetEpoch),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Merges a remote config block (JSON from `export_config_state`) per-slot
-     * last-writer-wins on `(updated_at, device_id)`. A winning slot replaces
-     * the local config wholesale and adopts the remote stamp so the merge
-     * converges. Slots for a challenge this store has not seen are skipped
-     * (they land on a later sync, after the challenge arrives).
-     *
-     * `expected_reset_epoch` is the reset generation captured at the round-
-     * trip's start. A stale block (a `reset_all_data` ran since) NO-OPs and
-     * returns `StaleReset` rather than re-materializing the wiped challenge
-     * config on a store the user just started over (docs/PHASE2.md).
-     */
-open func applyRemoteConfig(blockJson: String, expectedResetEpoch: Int64)throws  -> SyncOutcome  {
-    return try  FfiConverterTypeSyncOutcome_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_apply_remote_config(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(blockJson),
-        FfiConverterInt64.lower(expectedResetEpoch),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Idempotent upsert of pulled events: uuids already present (including
-     * revoked ones) are skipped, so replays and self-echoes are no-ops.
-     * Inserted rows are marked remote-origin so `pending_events` never pushes
-     * them back. The whole batch validates first and applies atomically.
-     * Returns the number of events actually inserted.
-     */
-open func applyRemoteEvents(events: [UniWireEvent])throws  -> UInt32  {
-    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_apply_remote_events(
-            self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeUniWireEvent.lower(events),uniffiCallStatus
-    )
-})
-}
-    
-    /**
      * Apply the response using the local context returned by `prepare_sync`.
      * A reset invalidates the response. All writes commit together so an
      * error leaves the response safe to retry with the same context.
      */
-open func applySyncResponse(localContext: SyncContext, response: SyncResponseChanges)throws  -> PullResult  {
+open func applySyncResponse(localContext: UniSyncContext, response: UniSyncResponseChanges)throws  -> PullResult  {
     return try  FfiConverterTypePullResult_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
         uniffiCallStatus in
     uniffi_drome_core_fn_method_dromestore_apply_sync_response(
             self.uniffiCloneHandle(),
-        FfiConverterTypeSyncContext_lower(localContext),
-        FfiConverterTypeSyncResponseChanges_lower(response),uniffiCallStatus
+        FfiConverterTypeUniSyncContext_lower(localContext),
+        FfiConverterTypeUniSyncResponseChanges_lower(response),uniffiCallStatus
     )
 })
 }
@@ -1219,24 +982,6 @@ open func createChallenge(cfg: UniNewChallenge)throws  -> UniChallenge  {
 })
 }
     
-    /**
-     * This store's current reset generation (docs/PHASE2.md, sync/reset epoch
-     * invariant). The SyncEngine reads this ONCE at the start of a sync
-     * round-trip and passes it back into every cursor-or-state-mutating tail
-     * write (`ack_pushed`, `apply_remote_config`, `set_last_server_seq`,
-     * `apply_pull_batch`); a `reset_all_data` between the capture and the tail
-     * bumps the epoch, so those writes NO-OP (return `StaleReset`) instead of
-     * resurrecting pre-reset sync state. A never-reset store reads 0.
-     */
-open func currentResetEpoch()throws  -> Int64  {
-    return try  FfiConverterInt64.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_current_reset_epoch(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
 open func dayState(date: String, now: LocalInstant)throws  -> UniDayState  {
     return try  FfiConverterTypeUniDayState_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
         uniffiCallStatus in
@@ -1244,34 +989,6 @@ open func dayState(date: String, now: LocalInstant)throws  -> UniDayState  {
             self.uniffiCloneHandle(),
         FfiConverterString.lower(date),
         FfiConverterTypeLocalInstant_lower(now),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * This store's stable device id (the config-LWW tiebreak; also sent with
-     * sync requests so the server can label event provenance). Minted once
-     * and persisted on first use.
-     */
-open func deviceId()throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_device_id(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * This store's current config block (challenge settings, presets, extras)
-     * with per-slot LWW stamps, as JSON — the `config` half of a sync
-     * round-trip. Empty (`{}`) when no challenge is active.
-     */
-open func exportConfigState()throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_export_config_state(
-            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1318,20 +1035,6 @@ open func importJson(snapshot: String)throws   {try rustCallWithError(FfiConvert
         FfiConverterString.lower(snapshot),uniffiCallStatus
     )
 }
-}
-    
-    /**
-     * `context`'s pull cursor (the highest `server_seq` this store has
-     * applied). 0 when the context has never pulled.
-     */
-open func lastServerSeq(context: String)throws  -> Int64  {
-    return try  FfiConverterInt64.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_last_server_seq(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(context),uniffiCallStatus
-    )
-})
 }
     
 open func logDietOk(now: LocalInstant, effectiveDate: String?)throws  -> UniLogResult  {
@@ -1462,29 +1165,12 @@ open func logWorkout(durationMin: UInt32, outdoor: Bool, note: String?, startedA
 }
     
     /**
-     * Local events past `context`'s `synced_through` watermark, oldest first,
-     * capped at `limit`, serialized for the wire. Remote-origin events are
-     * never returned (they came FROM the server); `photo_done` payloads have
-     * `photo_ref` stripped at this boundary (the local rows keep theirs).
-     */
-open func pendingEvents(context: String, limit: UInt32)throws  -> [UniWireEvent]  {
-    return try  FfiConverterSequenceTypeUniWireEvent.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_pending_events(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(context),
-        FfiConverterUInt32.lower(limit),uniffiCallStatus
-    )
-})
-}
-    
-    /**
      * Prepare the request fields and local context from one SQLite snapshot.
      * The event batch is capped at `limit`. The transaction can mint this
      * store's device ID on first use. Only `local_context` stays on-device.
      */
-open func prepareSync(context: String, limit: UInt32)throws  -> PreparedSync  {
-    return try  FfiConverterTypePreparedSync_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
+open func prepareSync(context: String, limit: UInt32)throws  -> UniPreparedSync  {
+    return try  FfiConverterTypeUniPreparedSync_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
         uniffiCallStatus in
     uniffi_drome_core_fn_method_dromestore_prepare_sync(
             self.uniffiCloneHandle(),
@@ -1625,28 +1311,6 @@ open func setExtraEnabled(extraId: String, enabled: Bool, now: LocalInstant)thro
         FfiConverterTypeLocalInstant_lower(now),uniffiCallStatus
     )
 }
-}
-    
-    /**
-     * Advances `context`'s pull cursor after applying a pull batch.
-     *
-     * `expected_reset_epoch` is the reset generation captured at the round-
-     * trip's start; a stale advance (a `reset_all_data` ran since) NO-OPs and
-     * returns `StaleReset`. This is the exact write the data-loss race turned
-     * on: without the gate, a stale round-trip re-created `sync_state` with a
-     * pre-reset `last_server_seq`, so later clean pulls (`server_seq > cursor`)
-     * skipped the account's own re-pullable history forever (docs/PHASE2.md).
-     */
-open func setLastServerSeq(context: String, seq: Int64, expectedResetEpoch: Int64)throws  -> SyncOutcome  {
-    return try  FfiConverterTypeSyncOutcome_lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
-        uniffiCallStatus in
-    uniffi_drome_core_fn_method_dromestore_set_last_server_seq(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(context),
-        FfiConverterInt64.lower(seq),
-        FfiConverterInt64.lower(expectedResetEpoch),uniffiCallStatus
-    )
-})
 }
     
     /**
@@ -1884,86 +1548,17 @@ public func FfiConverterTypeLocalInstant_lower(_ value: LocalInstant) -> RustBuf
 
 
 /**
- * A consistent snapshot of the request fields and their local context.
- */
-public struct PreparedSync: Equatable, Hashable {
-    public var localContext: SyncContext
-    public var deviceId: String
-    public var events: [UniWireEvent]
-    public var lastServerSeq: Int64
-    public var configJson: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(localContext: SyncContext, deviceId: String, events: [UniWireEvent], lastServerSeq: Int64, configJson: String) {
-        self.localContext = localContext
-        self.deviceId = deviceId
-        self.events = events
-        self.lastServerSeq = lastServerSeq
-        self.configJson = configJson
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension PreparedSync: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypePreparedSync: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreparedSync {
-        return
-            try PreparedSync(
-                localContext: FfiConverterTypeSyncContext.read(from: &buf), 
-                deviceId: FfiConverterString.read(from: &buf), 
-                events: FfiConverterSequenceTypeUniWireEvent.read(from: &buf), 
-                lastServerSeq: FfiConverterInt64.read(from: &buf), 
-                configJson: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: PreparedSync, into buf: inout [UInt8]) {
-        FfiConverterTypeSyncContext.write(value.localContext, into: &buf)
-        FfiConverterString.write(value.deviceId, into: &buf)
-        FfiConverterSequenceTypeUniWireEvent.write(value.events, into: &buf)
-        FfiConverterInt64.write(value.lastServerSeq, into: &buf)
-        FfiConverterString.write(value.configJson, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypePreparedSync_lift(_ buf: RustBuffer) throws -> PreparedSync {
-    return try FfiConverterTypePreparedSync.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypePreparedSync_lower(_ value: PreparedSync) -> RustBuffer {
-    return FfiConverterTypePreparedSync.lower(value)
-}
-
-
-/**
- * The result of `apply_sync_response` or `apply_pull_batch`: whether the
- * response applied and how many pulled events were newly inserted (0 on
+ * The result of `apply_sync_response`: whether the response applied
+ * and how many pulled events were newly inserted (0 on
  * `StaleReset` or when every pulled event was already present by UUID).
  */
 public struct PullResult: Equatable, Hashable {
-    public var outcome: SyncOutcome
+    public var outcome: UniSyncOutcome
     public var inserted: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(outcome: SyncOutcome, inserted: UInt32) {
+    public init(outcome: UniSyncOutcome, inserted: UInt32) {
         self.outcome = outcome
         self.inserted = inserted
     }
@@ -1984,13 +1579,13 @@ public struct FfiConverterTypePullResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PullResult {
         return
             try PullResult(
-                outcome: FfiConverterTypeSyncOutcome.read(from: &buf), 
+                outcome: FfiConverterTypeUniSyncOutcome.read(from: &buf), 
                 inserted: FfiConverterUInt32.read(from: &buf)
         )
     }
 
     public static func write(_ value: PullResult, into buf: inout [UInt8]) {
-        FfiConverterTypeSyncOutcome.write(value.outcome, into: &buf)
+        FfiConverterTypeUniSyncOutcome.write(value.outcome, into: &buf)
         FfiConverterUInt32.write(value.inserted, into: &buf)
     }
 }
@@ -2062,134 +1657,6 @@ public func FfiConverterTypeShareCardWorkout_lift(_ buf: RustBuffer) throws -> S
 #endif
 public func FfiConverterTypeShareCardWorkout_lower(_ value: ShareCardWorkout) -> RustBuffer {
     return FfiConverterTypeShareCardWorkout.lower(value)
-}
-
-
-/**
- * Local account context and reset generation captured by `prepare_sync`.
- * The client passes this back to `apply_sync_response` after the request.
- */
-public struct SyncContext: Equatable, Hashable {
-    public var context: String
-    public var resetEpoch: Int64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(context: String, resetEpoch: Int64) {
-        self.context = context
-        self.resetEpoch = resetEpoch
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension SyncContext: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeSyncContext: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncContext {
-        return
-            try SyncContext(
-                context: FfiConverterString.read(from: &buf), 
-                resetEpoch: FfiConverterInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: SyncContext, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.context, into: &buf)
-        FfiConverterInt64.write(value.resetEpoch, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeSyncContext_lift(_ buf: RustBuffer) throws -> SyncContext {
-    return try FfiConverterTypeSyncContext.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeSyncContext_lower(_ value: SyncContext) -> RustBuffer {
-    return FfiConverterTypeSyncContext.lower(value)
-}
-
-
-/**
- * The data the store persists from a successful sync response. The optional
- * winner ID comes from the server's `active_challenge_conflict` field.
- */
-public struct SyncResponseChanges: Equatable, Hashable {
-    public var ackedUuids: [String]
-    public var configJson: String
-    public var winnerChallengeId: String?
-    public var events: [UniWireEvent]
-    public var newLastServerSeq: Int64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(ackedUuids: [String], configJson: String, winnerChallengeId: String?, events: [UniWireEvent], newLastServerSeq: Int64) {
-        self.ackedUuids = ackedUuids
-        self.configJson = configJson
-        self.winnerChallengeId = winnerChallengeId
-        self.events = events
-        self.newLastServerSeq = newLastServerSeq
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension SyncResponseChanges: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeSyncResponseChanges: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncResponseChanges {
-        return
-            try SyncResponseChanges(
-                ackedUuids: FfiConverterSequenceString.read(from: &buf), 
-                configJson: FfiConverterString.read(from: &buf), 
-                winnerChallengeId: FfiConverterOptionString.read(from: &buf), 
-                events: FfiConverterSequenceTypeUniWireEvent.read(from: &buf), 
-                newLastServerSeq: FfiConverterInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: SyncResponseChanges, into buf: inout [UInt8]) {
-        FfiConverterSequenceString.write(value.ackedUuids, into: &buf)
-        FfiConverterString.write(value.configJson, into: &buf)
-        FfiConverterOptionString.write(value.winnerChallengeId, into: &buf)
-        FfiConverterSequenceTypeUniWireEvent.write(value.events, into: &buf)
-        FfiConverterInt64.write(value.newLastServerSeq, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeSyncResponseChanges_lift(_ buf: RustBuffer) throws -> SyncResponseChanges {
-    return try FfiConverterTypeSyncResponseChanges.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeSyncResponseChanges_lower(_ value: SyncResponseChanges) -> RustBuffer {
-    return FfiConverterTypeSyncResponseChanges.lower(value)
 }
 
 
@@ -3076,6 +2543,75 @@ public func FfiConverterTypeUniNewChallenge_lower(_ value: UniNewChallenge) -> R
 
 
 /**
+ * A consistent snapshot of the request fields and their local context.
+ */
+public struct UniPreparedSync: Equatable, Hashable {
+    public var localContext: UniSyncContext
+    public var deviceId: String
+    public var events: [UniWireEvent]
+    public var lastServerSeq: Int64
+    public var configJson: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(localContext: UniSyncContext, deviceId: String, events: [UniWireEvent], lastServerSeq: Int64, configJson: String) {
+        self.localContext = localContext
+        self.deviceId = deviceId
+        self.events = events
+        self.lastServerSeq = lastServerSeq
+        self.configJson = configJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension UniPreparedSync: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUniPreparedSync: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UniPreparedSync {
+        return
+            try UniPreparedSync(
+                localContext: FfiConverterTypeUniSyncContext.read(from: &buf), 
+                deviceId: FfiConverterString.read(from: &buf), 
+                events: FfiConverterSequenceTypeUniWireEvent.read(from: &buf), 
+                lastServerSeq: FfiConverterInt64.read(from: &buf), 
+                configJson: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UniPreparedSync, into buf: inout [UInt8]) {
+        FfiConverterTypeUniSyncContext.write(value.localContext, into: &buf)
+        FfiConverterString.write(value.deviceId, into: &buf)
+        FfiConverterSequenceTypeUniWireEvent.write(value.events, into: &buf)
+        FfiConverterInt64.write(value.lastServerSeq, into: &buf)
+        FfiConverterString.write(value.configJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniPreparedSync_lift(_ buf: RustBuffer) throws -> UniPreparedSync {
+    return try FfiConverterTypeUniPreparedSync.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniPreparedSync_lower(_ value: UniPreparedSync) -> RustBuffer {
+    return FfiConverterTypeUniPreparedSync.lower(value)
+}
+
+
+/**
  * Per-task revocability of a day, for the UI's toggle affordances. A flag is
  * `true` exactly when a live (non-revoked) event of that kind is attributed
  * to the date — i.e. exactly when `revoke_task` would succeed for it.
@@ -3269,6 +2805,134 @@ public func FfiConverterTypeUniShareCardData_lift(_ buf: RustBuffer) throws -> U
 #endif
 public func FfiConverterTypeUniShareCardData_lower(_ value: UniShareCardData) -> RustBuffer {
     return FfiConverterTypeUniShareCardData.lower(value)
+}
+
+
+/**
+ * Local account context and reset generation captured by `prepare_sync`.
+ * The client passes this back to `apply_sync_response` after the request.
+ */
+public struct UniSyncContext: Equatable, Hashable {
+    public var context: String
+    public var resetEpoch: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(context: String, resetEpoch: Int64) {
+        self.context = context
+        self.resetEpoch = resetEpoch
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension UniSyncContext: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUniSyncContext: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UniSyncContext {
+        return
+            try UniSyncContext(
+                context: FfiConverterString.read(from: &buf), 
+                resetEpoch: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UniSyncContext, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.context, into: &buf)
+        FfiConverterInt64.write(value.resetEpoch, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniSyncContext_lift(_ buf: RustBuffer) throws -> UniSyncContext {
+    return try FfiConverterTypeUniSyncContext.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniSyncContext_lower(_ value: UniSyncContext) -> RustBuffer {
+    return FfiConverterTypeUniSyncContext.lower(value)
+}
+
+
+/**
+ * The data the store persists from a successful sync response. The optional
+ * winner ID comes from the server's `active_challenge_conflict` field.
+ */
+public struct UniSyncResponseChanges: Equatable, Hashable {
+    public var ackedUuids: [String]
+    public var configJson: String
+    public var winnerChallengeId: String?
+    public var events: [UniWireEvent]
+    public var newLastServerSeq: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ackedUuids: [String], configJson: String, winnerChallengeId: String?, events: [UniWireEvent], newLastServerSeq: Int64) {
+        self.ackedUuids = ackedUuids
+        self.configJson = configJson
+        self.winnerChallengeId = winnerChallengeId
+        self.events = events
+        self.newLastServerSeq = newLastServerSeq
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension UniSyncResponseChanges: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUniSyncResponseChanges: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UniSyncResponseChanges {
+        return
+            try UniSyncResponseChanges(
+                ackedUuids: FfiConverterSequenceString.read(from: &buf), 
+                configJson: FfiConverterString.read(from: &buf), 
+                winnerChallengeId: FfiConverterOptionString.read(from: &buf), 
+                events: FfiConverterSequenceTypeUniWireEvent.read(from: &buf), 
+                newLastServerSeq: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UniSyncResponseChanges, into buf: inout [UInt8]) {
+        FfiConverterSequenceString.write(value.ackedUuids, into: &buf)
+        FfiConverterString.write(value.configJson, into: &buf)
+        FfiConverterOptionString.write(value.winnerChallengeId, into: &buf)
+        FfiConverterSequenceTypeUniWireEvent.write(value.events, into: &buf)
+        FfiConverterInt64.write(value.newLastServerSeq, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniSyncResponseChanges_lift(_ buf: RustBuffer) throws -> UniSyncResponseChanges {
+    return try FfiConverterTypeUniSyncResponseChanges.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniSyncResponseChanges_lower(_ value: UniSyncResponseChanges) -> RustBuffer {
+    return FfiConverterTypeUniSyncResponseChanges.lower(value)
 }
 
 
@@ -3877,86 +3541,6 @@ public func FfiConverterTypeRulesetKind_lower(_ value: RulesetKind) -> RustBuffe
 
 
 /**
- * Whether a cursor-or-state-mutating sync write took effect, or was dropped
- * because a `reset_all_data` ran since the round-trip captured its reset
- * epoch (docs/PHASE2.md, sync/reset epoch invariant). A `StaleReset` is NOT
- * an error — it is the honest signal that this in-flight round-trip was
- * invalidated by a local "Start over"; the caller discards its results and
- * starts a fresh sync, which begins at cursor 0 and recovers full history.
- */
-
-public enum SyncOutcome: Equatable, Hashable {
-    
-    /**
-     * Epochs matched: the write applied normally.
-     */
-    case applied
-    /**
-     * A reset invalidated this round-trip; the write was a no-op.
-     */
-    case staleReset
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension SyncOutcome: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeSyncOutcome: FfiConverterRustBuffer {
-    typealias SwiftType = SyncOutcome
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncOutcome {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .applied
-        
-        case 2: return .staleReset
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: SyncOutcome, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .applied:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .staleReset:
-            writeInt(&buf, Int32(2))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeSyncOutcome_lift(_ buf: RustBuffer) throws -> SyncOutcome {
-    return try FfiConverterTypeSyncOutcome.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeSyncOutcome_lower(_ value: SyncOutcome) -> RustBuffer {
-    return FfiConverterTypeSyncOutcome.lower(value)
-}
-
-
-
-/**
  * Crate-wide error type. Crossed to Swift as a flat error (variant + message).
  */
 public 
@@ -4205,6 +3789,83 @@ public func FfiConverterTypeUniRevocableTask_lift(_ buf: RustBuffer) throws -> U
 #endif
 public func FfiConverterTypeUniRevocableTask_lower(_ value: UniRevocableTask) -> RustBuffer {
     return FfiConverterTypeUniRevocableTask.lower(value)
+}
+
+
+
+/**
+ * Whether a response applied or a local "Start over" invalidated it.
+ * On `StaleReset`, the caller discards the response and prepares a fresh
+ * sync starting at cursor 0 to recover history (docs/PHASE2.md).
+ */
+
+public enum UniSyncOutcome: Equatable, Hashable {
+    
+    /**
+     * Epochs matched: the write applied normally.
+     */
+    case applied
+    /**
+     * A reset invalidated this round-trip; the write was a no-op.
+     */
+    case staleReset
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension UniSyncOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUniSyncOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = UniSyncOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UniSyncOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .applied
+        
+        case 2: return .staleReset
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: UniSyncOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .applied:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .staleReset:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniSyncOutcome_lift(_ buf: RustBuffer) throws -> UniSyncOutcome {
+    return try FfiConverterTypeUniSyncOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniSyncOutcome_lower(_ value: UniSyncOutcome) -> RustBuffer {
+    return FfiConverterTypeUniSyncOutcome.lower(value)
 }
 
 
@@ -4569,22 +4230,7 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_drome_core_checksum_method_dromestore_ack_pushed() != 15558) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_drome_core_checksum_method_dromestore_active_challenge() != 23275) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_adopt_active_challenge() != 1966) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_apply_pull_batch() != 5823) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_apply_remote_config() != 56301) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_apply_remote_events() != 27145) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_apply_sync_response() != 61012) {
@@ -4608,16 +4254,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_drome_core_checksum_method_dromestore_create_challenge() != 15512) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_drome_core_checksum_method_dromestore_current_reset_epoch() != 13420) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_drome_core_checksum_method_dromestore_day_state() != 35962) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_device_id() != 62242) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_export_config_state() != 57581) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_export_csv() != 51127) {
@@ -4630,9 +4267,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_import_json() != 11569) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_last_server_seq() != 30956) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_log_diet_ok() != 4118) {
@@ -4662,9 +4296,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_drome_core_checksum_method_dromestore_log_workout() != 4364) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_drome_core_checksum_method_dromestore_pending_events() != 40141) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_drome_core_checksum_method_dromestore_prepare_sync() != 36460) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4687,9 +4318,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_set_extra_enabled() != 34287) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_drome_core_checksum_method_dromestore_set_last_server_seq() != 43219) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_set_start_date() != 22348) {

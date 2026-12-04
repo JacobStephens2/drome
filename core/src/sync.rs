@@ -25,12 +25,9 @@ pub const SLOT_CHALLENGE: &str = "challenge";
 pub const SLOT_PRESETS: &str = "presets";
 pub const SLOT_EXTRAS: &str = "extras";
 
-/// Whether a cursor-or-state-mutating sync write took effect, or was dropped
-/// because a `reset_all_data` ran since the round-trip captured its reset
-/// epoch (docs/PHASE2.md, sync/reset epoch invariant). A `StaleReset` is NOT
-/// an error — it is the honest signal that this in-flight round-trip was
-/// invalidated by a local "Start over"; the caller discards its results and
-/// starts a fresh sync, which begins at cursor 0 and recovers full history.
+/// Whether a response applied or a local "Start over" invalidated it.
+/// On `StaleReset`, the caller discards the response and prepares a fresh
+/// sync starting at cursor 0 to recover history (docs/PHASE2.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, Serialize, Deserialize)]
 pub enum SyncOutcome {
     /// Epochs matched: the write applied normally.
@@ -39,8 +36,8 @@ pub enum SyncOutcome {
     StaleReset,
 }
 
-/// The result of `apply_sync_response` or `apply_pull_batch`: whether the
-/// response applied and how many pulled events were newly inserted (0 on
+/// The result of `apply_sync_response`: whether the response applied
+/// and how many pulled events were newly inserted (0 on
 /// `StaleReset` or when every pulled event was already present by UUID).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record, Serialize, Deserialize)]
 pub struct PullResult {
@@ -514,11 +511,7 @@ pub(crate) fn apply_sync_conflict(
 /// This entry point bypasses LWW for the winner's slots, adopting the winner
 /// named by the response's `active_challenge_conflict` regardless of stamp and
 /// archiving every other local challenge. Idempotent. Caller holds a write tx.
-pub(crate) fn adopt_active_challenge(
-    conn: &Connection,
-    block: &ConfigBlock,
-    winner_id: &str,
-) -> Result<()> {
+fn adopt_active_challenge(conn: &Connection, block: &ConfigBlock, winner_id: &str) -> Result<()> {
     validate_wire_id(winner_id, "winner challenge id")?;
     apply_config_slots(conn, block, ConfigMerge::AdoptWinner(winner_id))?;
     // Belt-and-suspenders: only once the winner row is actually present locally,
@@ -740,23 +733,17 @@ pub(crate) fn get_last_server_seq(conn: &Connection, context: &str) -> Result<i6
     Ok(read_state(conn, context)?.1)
 }
 
-pub(crate) fn set_last_server_seq(conn: &Connection, context: &str, seq: i64) -> Result<()> {
-    validate_context(context)?;
-    validate_server_seq(seq)?;
-    ensure_state_row(conn, context)?;
-    conn.execute(
-        "UPDATE sync_state SET last_server_seq = ?1 WHERE context = ?2",
-        params![seq, context],
-    )?;
-    Ok(())
-}
-
 /// Advance the cursor while holding the response's write transaction. A
 /// delayed response from the same reset epoch may carry an older cursor.
 pub(crate) fn advance_last_server_seq(conn: &Connection, context: &str, seq: i64) -> Result<()> {
     validate_server_seq(seq)?;
     let current = get_last_server_seq(conn, context)?;
-    set_last_server_seq(conn, context, current.max(seq))
+    ensure_state_row(conn, context)?;
+    conn.execute(
+        "UPDATE sync_state SET last_server_seq = ?1 WHERE context = ?2",
+        params![current.max(seq), context],
+    )?;
+    Ok(())
 }
 
 fn validate_server_seq(seq: i64) -> Result<()> {
@@ -793,13 +780,9 @@ fn ensure_state_row(conn: &Connection, context: &str) -> Result<()> {
 // Reset epoch (the sync/reset atomicity invariant — docs/PHASE2.md)
 // ---------------------------------------------------------------------------
 
-/// This store's current reset generation. A sync round-trip captures this at
-/// the start (via `DromeStore::current_reset_epoch`) and threads it back into
-/// its tail writes; those writes no-op when it no longer matches, because a
-/// `reset_all_data` bumped it mid-round-trip. Defaults to 0 for a store
-/// opened before this table existed (treated as never-reset). Caller reads
-/// under the same lock as the mutation it guards, so the check is atomic with
-/// the write (no reset can slip in between).
+/// This store's reset generation (0 until the first `reset_all_data`).
+/// `prepare_sync` captures it with the request snapshot. `apply_sync_response`
+/// checks it inside the transaction that would commit the response.
 pub(crate) fn current_reset_epoch(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT epoch FROM sync_epoch WHERE id = 1", [], |r| {
         r.get(0)
@@ -820,17 +803,4 @@ pub(crate) fn bump_reset_epoch(conn: &Connection) -> Result<()> {
         [],
     )?;
     Ok(())
-}
-
-/// The gate every stale-deliverable sync write shares: `Applied` when the
-/// captured epoch still matches this store's current reset generation,
-/// `StaleReset` when a reset has since moved it on. Evaluated inside the
-/// caller's write transaction so the decision and the write it guards commit
-/// together.
-pub(crate) fn reset_gate(conn: &Connection, expected_epoch: i64) -> Result<SyncOutcome> {
-    if current_reset_epoch(conn)? == expected_epoch {
-        Ok(SyncOutcome::Applied)
-    } else {
-        Ok(SyncOutcome::StaleReset)
-    }
 }
