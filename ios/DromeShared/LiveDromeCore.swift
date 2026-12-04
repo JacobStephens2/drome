@@ -361,78 +361,42 @@ final class LiveDromeCore: DromeCoreClient, @unchecked Sendable {
 
     // MARK: - DromeCoreClient: sync (Phase 2)
 
-    func deviceId() throws -> String {
-        try call { try store.deviceId() }
+    func prepareSync(context: String, limit: UInt32) throws -> PreparedSync {
+        let prepared = try call { try store.prepareSync(context: context, limit: limit) }
+        return PreparedSync(
+            localContext: SyncContext(
+                context: prepared.localContext.context,
+                resetEpoch: prepared.localContext.resetEpoch
+            ),
+            deviceId: prepared.deviceId,
+            events: prepared.events.map(Self.wireEvent),
+            lastServerSeq: prepared.lastServerSeq,
+            configJSON: prepared.configJson
+        )
     }
 
-    func currentResetEpoch() throws -> Int64 {
-        try call { try store.currentResetEpoch() }
-    }
-
-    func pendingEvents(context: String, limit: UInt32) throws -> [WireEvent] {
-        try call { try store.pendingEvents(context: context, limit: limit).map(Self.wireEvent) }
-    }
-
-    @discardableResult
-    func ackPushed(context: String, uuids: [String], expectedResetEpoch: Int64) throws
-        -> SyncOutcome
-    {
-        try call {
-            try store.ackPushed(context: context, uuids: uuids, expectedResetEpoch: expectedResetEpoch)
-        }
-    }
-
-    @discardableResult
-    func applyRemoteEvents(_ events: [WireEvent]) throws -> UInt32 {
-        try call { try store.applyRemoteEvents(events: events.map(Self.uniWireEvent)) }
-    }
-
-    func exportConfigState() throws -> String {
-        try call { try store.exportConfigState() }
-    }
-
-    @discardableResult
-    func applyRemoteConfig(_ blockJson: String, expectedResetEpoch: Int64) throws -> SyncOutcome {
-        try call {
-            try store.applyRemoteConfig(blockJson: blockJson, expectedResetEpoch: expectedResetEpoch)
-        }
-    }
-
-    func adoptActiveChallenge(blockJson: String, winnerChallengeId: String) throws {
-        try call {
-            try store.adoptActiveChallenge(blockJson: blockJson, winnerChallengeId: winnerChallengeId)
-        }
-    }
-
-    func lastServerSeq(context: String) throws -> Int64 {
-        try call { try store.lastServerSeq(context: context) }
-    }
-
-    @discardableResult
-    func setLastServerSeq(context: String, seq: Int64, expectedResetEpoch: Int64) throws
-        -> SyncOutcome
-    {
-        try call {
-            try store.setLastServerSeq(
-                context: context, seq: seq, expectedResetEpoch: expectedResetEpoch
+    func applySyncResponse(
+        localContext: SyncContext,
+        response: SyncResponseChanges
+    ) throws -> SyncOutcome {
+        let result = try call {
+            try store.applySyncResponse(
+                localContext: UniSyncContext(
+                    context: localContext.context,
+                    resetEpoch: localContext.resetEpoch
+                ),
+                response: UniSyncResponseChanges(
+                    ackedUuids: response.ackedUuids,
+                    configJson: response.configJSON,
+                    winnerChallengeId: response.winnerChallengeId,
+                    events: response.events.map(Self.uniWireEvent),
+                    newLastServerSeq: response.newLastServerSeq
+                )
             )
         }
-    }
-
-    @discardableResult
-    func applyPullBatch(
-        context: String,
-        events: [WireEvent],
-        newLastServerSeq: Int64,
-        expectedResetEpoch: Int64
-    ) throws -> PullResult {
-        try call {
-            try store.applyPullBatch(
-                context: context,
-                events: events.map(Self.uniWireEvent),
-                newLastServerSeq: newLastServerSeq,
-                expectedResetEpoch: expectedResetEpoch
-            )
+        switch result.outcome {
+        case .applied: return .applied
+        case .staleReset: return .staleReset
         }
     }
 }

@@ -2,25 +2,9 @@
 //  SyncEngine.swift
 //  Drome
 //
-//  Drives ONE sync round-trip against the core facade, exactly per the
-//  reset-epoch invariant (docs/PHASE2.md "Reset epoch"). The engine only moves
-//  JSON over the network and stamps status — all rules, dedup, LWW, and the
-//  reset gate live in the Rust core.
-//
-//  Round-trip control flow (the whole point of this file):
-//    1. Capture currentResetEpoch() ONCE at the start.
-//    2. Gather pendingEvents + exportConfigState + lastServerSeq (+ deviceId).
-//    3. POST /v1/sync  ← the ONLY await between the epoch capture and the tail.
-//    4. Apply the response through the epoch-gated tail writes:
-//         ackPushed(epoch) → applyRemoteConfig(epoch) [or adoptActiveChallenge
-//         on conflict] → applyPullBatch(epoch).
-//       If ANY returns .staleReset (a "Start over" landed mid-round-trip),
-//       ABORT cleanly — advance nothing — and reschedule. Because the tail runs
-//       with no await between its steps on the main actor, once ackPushed
-//       confirms the epoch still matches, no reset can interleave before the
-//       remaining writes, so the (ungated-by-design) conflict adoption is safe.
-//    5. On 401, refresh once and retry; if refresh is also rejected, sign out
-//       locally (local data untouched) and surface it.
+//  Drives the HTTP exchange between the shared store's prepare and apply calls
+//  (docs/PHASE2.md). A reset during the request invalidates the response and
+//  schedules a fresh round-trip. On 401, refresh the session and retry once.
 //
 //  Scheduling is opportunistic: a debounced trigger after logs and on
 //  foreground, serialized so two round-trips can never overlap, and never
@@ -216,76 +200,37 @@ final class SyncEngine {
     // MARK: - The round-trip (reset-epoch invariant)
 
     private enum RoundTripOutcome {
-        case completed(insertedEvents: UInt32, conflict: Bool, moreToPush: Bool, moreToPull: Bool)
-        /// A reset landed mid-round-trip; the tail no-oped. Nothing advanced.
+        case completed(conflict: Bool, moreToPush: Bool, moreToPull: Bool)
+        /// A reset landed mid-round-trip and the store discarded the response.
         case staleReset
     }
 
     private func roundTrip(accessToken: String) async throws -> RoundTripOutcome {
-        // 1. Capture the reset epoch ONCE (threaded into every tail write below).
-        let epoch = try client.currentResetEpoch()
-        let deviceId = try client.deviceId()
-        let lastSeq = try client.lastServerSeq(context: context)
-        let pending = try client.pendingEvents(context: context, limit: pushBatchLimit)
-        let configJSON = try client.exportConfigState()
-
-        // 2. Network round-trip — the ONLY await between the epoch capture and
-        //    the tail, so a "Start over" can only interleave HERE.
+        let prepared = try client.prepareSync(context: context, limit: pushBatchLimit)
         let response = try await api.sync(
             SyncRequest(
-                deviceId: deviceId,
-                lastServerSeq: lastSeq,
-                events: pending,
-                configJSON: configJSON
+                deviceId: prepared.deviceId,
+                lastServerSeq: prepared.lastServerSeq,
+                events: prepared.events,
+                configJSON: prepared.configJSON
             ),
             accessToken: accessToken
         )
-
-        // 3. Tail writes — each gated on the captured epoch. No await from here
-        //    to the end: once ackPushed confirms the epoch, no reset can slip in
-        //    before the remaining writes (see file header).
-        if try client.ackPushed(
-            context: context,
-            uuids: response.ackedUuids,
-            expectedResetEpoch: epoch
-        ) == .staleReset {
-            return .staleReset
-        }
-
-        let hadConflict = response.activeChallengeConflict != nil
-        if let conflict = response.activeChallengeConflict {
-            // The one-active-challenge race: force-adopt the server-declared
-            // winner (plain LWW can't — the loser's stamp may be newer). This
-            // archives the local challenge and adopts the winner regardless.
-            try client.adoptActiveChallenge(
-                blockJson: response.configJSON,
-                winnerChallengeId: conflict.winnerChallengeId
+        let outcome = try client.applySyncResponse(
+            localContext: prepared.localContext,
+            response: SyncResponseChanges(
+                ackedUuids: response.ackedUuids,
+                configJSON: response.configJSON,
+                winnerChallengeId: response.activeChallengeConflict?.winnerChallengeId,
+                events: response.events,
+                newLastServerSeq: response.newLastServerSeq
             )
-        } else if try client.applyRemoteConfig(
-            response.configJSON,
-            expectedResetEpoch: epoch
-        ) == .staleReset {
-            return .staleReset
-        }
-
-        let pull = try client.applyPullBatch(
-            context: context,
-            events: response.events,
-            newLastServerSeq: response.newLastServerSeq,
-            expectedResetEpoch: epoch
         )
-        if pull.outcome == .staleReset {
-            return .staleReset
-        }
+        guard outcome == .applied else { return .staleReset }
 
-        // A full push batch means more may be queued behind it — drain across
-        // round-trips so a large backlog (e.g. a months-later fresh sign-in)
-        // isn't stranded above the per-round-trip cap.
-        let moreToPush = pending.count >= Int(pushBatchLimit)
         return .completed(
-            insertedEvents: pull.inserted,
-            conflict: hadConflict,
-            moreToPush: moreToPush,
+            conflict: response.activeChallengeConflict != nil,
+            moreToPush: prepared.events.count >= Int(pushBatchLimit),
             moreToPull: response.moreToPull
         )
     }
@@ -297,10 +242,7 @@ final class SyncEngine {
             // starts at cursor 0 and recovers full history — schedule it.
             status = .idle
             triggerSync()
-        case .completed(_, let conflict, let moreToPush, let moreToPull):
-            // `insertedEvents` is deliberately ignored: a config-only pull
-            // changes local state with zero inserts, so the refresh below is
-            // unconditional (see comment).
+        case .completed(let conflict, let moreToPush, let moreToPull):
             lastSyncedAt = Date()
             status = .idle
             if conflict {
@@ -310,10 +252,8 @@ final class SyncEngine {
                 appModel?.noteConflictAdopted()
             }
             // Re-project on EVERY completed round-trip: a config-only pull (a
-            // synced challenge/book/extras/presets change carries no events, so
-            // inserted == 0) must not stay invisible — otherwise a fresh device
-            // can sit on onboarding until an unrelated refresh, and a running
-            // board can show stale config after another device edits it.
+            // synced challenge, book, extra, or preset change) can populate the
+            // board on a fresh device or change an existing board.
             appModel?.refreshAfterSync()
             // Converge after adopting a winner (pull its events/cursor), keep
             // draining a large push backlog, or fetch the next capped pull batch.

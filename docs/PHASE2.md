@@ -40,17 +40,23 @@ projections never sync, they recompute.
   A device that ran a local "Start over" (`reset_all_data`) re-mints its device
   ID. On its next sync the server sees the previous device ID as a different
   device and returns its server-held history. UUID dedup keeps this pull idempotent.
-- **Client transaction**. `prepare_sync` reads the device ID, capped push
-  events, pull cursor, and config from one SQLite snapshot. The account context
-  and `reset_epoch` travel in a local record that the client passes back to
-  `apply_sync_response`. One immediate transaction checks that epoch, records
-  the push acknowledgement, applies config, inserts pulled history, and advances
-  the cursor. A write failure rolls back the whole response so it can be retried.
+- **Client transactions**. iOS and Android use the same two `DromeStore`
+  operations through UniFFI. `prepare_sync(context, limit)` uses one immediate
+  SQLite transaction to get or mint the device ID and read the capped push
+  events, pull cursor, config, and reset epoch from the same snapshot. The app
+  sends the request fields to `POST /v1/sync` after the transaction completes.
+  It then passes the originating local record (account context and epoch) and
+  the response changes to `apply_sync_response`. A new immediate transaction
+  checks the epoch, records the push acknowledgement, merges config or adopts
+  the conflict winner, inserts pulled history, and advances that account's
+  cursor without rewinding it. A failure rolls back the whole response so it
+  can be retried.
 - **Reset epoch**. `reset_all_data` increments the single-row `sync_epoch`
   generation in the same transaction as the wipe. If it ran after preparation,
   `apply_sync_response` returns `StaleReset` before any response writes, including
-  conflict winner adoption. A clean post-reset sync starts at cursor 0 and can
-  recover the account's history. The epoch and context are local to the client.
+  conflict winner adoption. The app discards the stale response and prepares
+  another round-trip at cursor 0 to recover the account's history. The epoch and
+  context remain on the device. The HTTP request and response fields are unchanged.
 - Water totals, task states, runs: correct by construction — events merge additively,
   order-independent up to per-day recompute; per-event `logged_at`/`effective_date`
   travel with the event so attribution is identical on every device.
@@ -75,10 +81,12 @@ projections never sync, they recompute.
 - **Photos never sync in Phase 2**: the `photo_done` event syncs WITHOUT `photo_ref`
   (stripped client-side before push; refs are meaningless off-device). Opt-in encrypted
   photo sync is a later, separate design.
-- The store exports both round-trip operations and the earlier individual
-  sync operations through UniFFI for native client migration. Sync is opportunistic
-  (foreground + after logs, debounced). The local store is the source of truth,
-  and the app is fully functional signed-out (accounts are opt-in for sync and groups).
+- Sync is opportunistic (foreground + after logs, debounced). After an applied
+  response, the app refreshes local projections even when only config changed.
+  It schedules another round-trip after conflict adoption, a full push batch,
+  or a response indicating more events to pull. The local store is the source
+  of truth, and the app is fully functional signed-out (accounts are opt-in for
+  sync and groups).
 
 ## Auth (Sign in with Apple)
 

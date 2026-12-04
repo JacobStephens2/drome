@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use drome_core::{
     BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, SyncOutcome,
-    SyncResponseChanges, WireEvent, JOB_EXTRA_ID,
+    SyncResponseChanges, JOB_EXTRA_ID,
 };
 use tempfile::TempDir;
 
@@ -146,11 +146,30 @@ fn first_sync_applies_config_and_history_together() {
         "remote-origin events are not pushed"
     );
     assert_eq!(
-        b.apply_sync_response(fresh.local_context, response)
-            .unwrap()
-            .inserted,
+        b.apply_sync_response(
+            fresh.local_context.clone(),
+            SyncResponseChanges {
+                new_last_server_seq: 12,
+                ..response.clone()
+            },
+        )
+        .unwrap()
+        .inserted,
         0,
         "replayed events are deduplicated by UUID"
+    );
+    assert_eq!(
+        b.prepare_sync(CTX.into(), 10_000).unwrap().last_server_seq,
+        12,
+        "the cursor advances even when the pull only contains duplicates"
+    );
+    let mut partial_replay = response;
+    partial_replay.events.truncate(1);
+    assert_eq!(
+        b.apply_sync_response(fresh.local_context, partial_replay)
+            .unwrap()
+            .inserted,
+        0
     );
 }
 
@@ -160,8 +179,7 @@ fn sync_applies_config_only_and_scopes_watermarks_to_the_prepared_context() {
     log_mixed_day(&a);
     let initial = a.prepare_sync(CTX.into(), 10_000).unwrap();
     let (_db, b) = open_store();
-    b.apply_remote_config(initial.config_json, epoch(&b))
-        .unwrap();
+    apply_config(&b, initial.config_json);
     b.set_current_book("A different book".into(), at("2026-07-04", 12, 0))
         .unwrap();
 
@@ -170,6 +188,7 @@ fn sync_applies_config_only_and_scopes_watermarks_to_the_prepared_context() {
     assert_eq!(prepared.local_context.context, context);
     assert_eq!(prepared.events, initial.events[..2]);
     let config = b.prepare_sync(context.into(), 0).unwrap();
+    assert_eq!(a.prepare_sync(context.into(), 2).unwrap(), prepared);
     let result = a
         .apply_sync_response(
             prepared.local_context,
@@ -191,6 +210,22 @@ fn sync_applies_config_only_and_scopes_watermarks_to_the_prepared_context() {
     let other = a.prepare_sync(CTX.into(), 10_000).unwrap();
     assert_eq!(other.events, initial.events);
     assert_eq!(other.last_server_seq, 0);
+
+    let result = a
+        .apply_sync_response(
+            next.local_context,
+            SyncResponseChanges {
+                acked_uuids: next.events.iter().map(|e| e.uuid.clone()).collect(),
+                ..config_response(next.config_json)
+            },
+        )
+        .unwrap();
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    assert!(a
+        .prepare_sync(context.into(), 10_000)
+        .unwrap()
+        .events
+        .is_empty());
 }
 
 #[test]
@@ -233,8 +268,7 @@ fn sync_response_rolls_back_and_can_be_retried_after_a_write_failure() {
     let before = a.prepare_sync(CTX.into(), 10_000).unwrap();
 
     let (_db, b) = open_store();
-    b.apply_remote_config(before.config_json.clone(), epoch(&b))
-        .unwrap();
+    apply_config(&b, before.config_json.clone());
     b.set_current_book("A different book".into(), at(day, 12, 0))
         .unwrap();
     b.log_water(500, at(day, 9, 0), None).unwrap();
@@ -399,84 +433,50 @@ fn incomplete_conflict_does_not_commit_response() {
     assert_eq!(loser.prepare_sync(CTX.into(), 10).unwrap(), before);
 }
 
-/// Server-less one-way sync: push A's config + pending events into B, then
-/// ack A locally (as a real server would after accepting them).
-fn push(from: &DromeStore, to: &DromeStore) -> Vec<WireEvent> {
-    // Each store gates its own tail writes on its own reset epoch; no reset
-    // runs in these tests, so the captured epoch always still matches.
-    let config = from.export_config_state().expect("export config");
-    let to_epoch = to.current_reset_epoch().expect("to epoch");
-    assert_eq!(
-        to.apply_remote_config(config, to_epoch)
-            .expect("apply config"),
-        SyncOutcome::Applied
-    );
-    let pending = from.pending_events(CTX.into(), 10_000).expect("pending");
-    to.apply_remote_events(pending.clone())
-        .expect("apply events");
-    let uuids: Vec<String> = pending.iter().map(|e| e.uuid.clone()).collect();
-    let from_epoch = from.current_reset_epoch().expect("from epoch");
-    assert_eq!(
-        from.ack_pushed(CTX.into(), uuids, from_epoch).expect("ack"),
-        SyncOutcome::Applied
-    );
-    pending
+fn config_response(config_json: String) -> SyncResponseChanges {
+    SyncResponseChanges {
+        acked_uuids: vec![],
+        config_json,
+        winner_challenge_id: None,
+        events: vec![],
+        new_last_server_seq: 0,
+    }
 }
 
-#[test]
-fn pending_events_then_ack_advances_the_watermark() {
-    let (_da, a) = store_a();
-    log_mixed_day(&a);
-
-    let first = a.pending_events(CTX.into(), 10_000).expect("pending");
-    assert!(!first.is_empty());
-    // A limit caps the batch; the events are oldest-first (stable id order).
-    let capped = a.pending_events(CTX.into(), 3).expect("capped");
-    assert_eq!(capped.len(), 3);
-    assert_eq!(capped[0], first[0]);
-
-    // Nothing acked yet: still fully pending.
-    assert_eq!(
-        a.pending_events(CTX.into(), 10_000).expect("still").len(),
-        first.len()
-    );
-
-    // Ack the first two; only the tail remains pending.
-    let epoch = a.current_reset_epoch().expect("epoch");
-    let acked: Vec<String> = first.iter().take(2).map(|e| e.uuid.clone()).collect();
-    a.ack_pushed(CTX.into(), acked, epoch).expect("ack");
-    let after = a.pending_events(CTX.into(), 10_000).expect("after");
-    assert_eq!(after.len(), first.len() - 2);
-    assert_eq!(after[0], first[2]);
-
-    // Ack the rest: nothing pending.
-    let rest: Vec<String> = first.iter().map(|e| e.uuid.clone()).collect();
-    a.ack_pushed(CTX.into(), rest, epoch).expect("ack rest");
-    assert!(a
-        .pending_events(CTX.into(), 10_000)
-        .expect("empty")
-        .is_empty());
+fn apply_config(store: &DromeStore, config_json: String) {
+    let prepared = store.prepare_sync(CTX.into(), 0).expect("prepare");
+    let applied = store
+        .apply_sync_response(prepared.local_context, config_response(config_json))
+        .expect("apply config");
+    assert_eq!(applied.outcome, SyncOutcome::Applied);
+    assert_eq!(applied.inserted, 0);
 }
 
-#[test]
-fn apply_remote_events_is_idempotent_on_replay() {
-    let (_da, a) = store_a();
-    log_mixed_day(&a);
-    let (_db, b) = open_store();
-    b.apply_remote_config(a.export_config_state().expect("cfg"), epoch(&b))
-        .expect("apply cfg");
-
-    let batch = a.pending_events(CTX.into(), 10_000).expect("pending");
-    let n1 = b.apply_remote_events(batch.clone()).expect("apply1");
-    assert_eq!(n1 as usize, batch.len());
-    // Re-applying the exact batch inserts nothing (dedup by uuid).
-    let n2 = b.apply_remote_events(batch.clone()).expect("apply2");
-    assert_eq!(n2, 0);
-    // A partial replay (subset) is also a no-op.
-    let n3 = b
-        .apply_remote_events(batch[..batch.len() / 2].to_vec())
-        .expect("apply3");
-    assert_eq!(n3, 0);
+/// Server-less one-way sync: send A's config and events to B, then ack A.
+fn push(from: &DromeStore, to: &DromeStore) {
+    let source = from.prepare_sync(CTX.into(), 10_000).expect("source");
+    let peer = to.prepare_sync(CTX.into(), 0).expect("peer");
+    let acked_uuids = source.events.iter().map(|e| e.uuid.clone()).collect();
+    let pulled = to
+        .apply_sync_response(
+            peer.local_context,
+            SyncResponseChanges {
+                events: source.events,
+                ..config_response(source.config_json.clone())
+            },
+        )
+        .expect("pull");
+    assert_eq!(pulled.outcome, SyncOutcome::Applied);
+    let acked = from
+        .apply_sync_response(
+            source.local_context,
+            SyncResponseChanges {
+                acked_uuids,
+                ..config_response(source.config_json)
+            },
+        )
+        .expect("ack");
+    assert_eq!(acked.outcome, SyncOutcome::Applied);
 }
 
 #[test]
@@ -490,14 +490,15 @@ fn remote_origin_events_are_never_re_pushed() {
     // B has applied all of A's events but must not echo them back: they are
     // remote-origin. B's own pending set is empty.
     assert!(b
-        .pending_events(CTX.into(), 10_000)
-        .expect("b pending")
+        .prepare_sync(CTX.into(), 10_000)
+        .unwrap()
+        .events
         .is_empty());
 
     // B logs something new of its own; only THAT is pending on B.
     b.log_water(500, at("2026-07-05", 8, 0), None)
         .expect("b water");
-    let b_pending = b.pending_events(CTX.into(), 10_000).expect("b pending2");
+    let b_pending = b.prepare_sync(CTX.into(), 10_000).unwrap().events;
     assert_eq!(b_pending.len(), 1);
     assert_eq!(b_pending[0].kind, "water_add");
 }
@@ -512,7 +513,7 @@ fn photo_ref_is_stripped_on_the_wire_but_intact_locally() {
     )
     .expect("photo");
 
-    let pending = a.pending_events(CTX.into(), 10_000).expect("pending");
+    let pending = a.prepare_sync(CTX.into(), 10_000).unwrap().events;
     let photo = pending
         .iter()
         .find(|e| e.kind == "photo_done")
@@ -623,8 +624,7 @@ fn config_lww_resolves_both_directions() {
     // Bring both stores to a shared challenge.
     let (_da, a) = store_a();
     let (_db, b) = open_store();
-    b.apply_remote_config(a.export_config_state().expect("cfg"), epoch(&b))
-        .expect("apply cfg");
+    apply_config(&b, a.prepare_sync(CTX.into(), 0).unwrap().config_json);
 
     // A edits the book earlier; B edits it later. B must win everywhere.
     a.set_current_book("Book A".into(), at("2026-07-04", 10, 0))
@@ -633,12 +633,10 @@ fn config_lww_resolves_both_directions() {
         .expect("b book");
 
     // B applies A's (older) config: keeps "Book B".
-    b.apply_remote_config(a.export_config_state().expect("a cfg"), epoch(&b))
-        .expect("b apply a");
+    apply_config(&b, a.prepare_sync(CTX.into(), 0).unwrap().config_json);
     assert_eq!(book(&b), "Book B");
     // A applies B's (newer) config: adopts "Book B".
-    a.apply_remote_config(b.export_config_state().expect("b cfg"), epoch(&a))
-        .expect("a apply b");
+    apply_config(&a, b.prepare_sync(CTX.into(), 0).unwrap().config_json);
     assert_eq!(book(&a), "Book B");
 
     // Presets is an independent slot: A sets presets after the book race; a
@@ -653,106 +651,12 @@ fn config_lww_resolves_both_directions() {
         at("2026-07-04", 12, 0),
     )
     .expect("a presets");
-    b.apply_remote_config(a.export_config_state().expect("a cfg2"), epoch(&b))
-        .expect("b apply presets");
+    apply_config(&b, a.prepare_sync(CTX.into(), 0).unwrap().config_json);
     let b_presets = b.container_presets().expect("b presets");
     assert_eq!(b_presets.len(), 1);
     assert_eq!(b_presets[0].id, "bottle");
     // The book slot did NOT regress on B (still "Book B"): presets is separate.
     assert_eq!(book(&b), "Book B");
-}
-
-#[test]
-fn last_server_seq_get_set_round_trips() {
-    let (_da, a) = store_a();
-    let e = epoch(&a);
-    assert_eq!(a.last_server_seq(CTX.into()).expect("initial"), 0);
-    assert_eq!(
-        a.set_last_server_seq(CTX.into(), 42, e).expect("set"),
-        SyncOutcome::Applied
-    );
-    assert_eq!(a.last_server_seq(CTX.into()).expect("after"), 42);
-    // A different context keeps its own cursor.
-    assert_eq!(a.last_server_seq("acct-2".into()).expect("other"), 0);
-    assert_eq!(
-        a.set_last_server_seq(CTX.into(), 100, e).expect("set2"),
-        SyncOutcome::Applied
-    );
-    assert_eq!(a.last_server_seq(CTX.into()).expect("after2"), 100);
-}
-
-#[test]
-fn adopt_active_challenge_overrides_newer_local_stamp() {
-    // Winner challenge created EARLIER (older LWW stamp).
-    let (_da, a) = open_store();
-    a.create_challenge(challenge_cfg("2026-06-21", at("2026-07-04", 10, 0)))
-        .expect("winner");
-    let winner_id = a.active_challenge().unwrap().unwrap().id;
-    let winner_config = a.export_config_state().expect("winner cfg");
-
-    // Loser challenge created LATER (newer stamp) on a separate store.
-    let (_db, b) = open_store();
-    b.create_challenge(challenge_cfg("2026-06-01", at("2026-07-04", 12, 0)))
-        .expect("loser");
-    let loser_id = b.active_challenge().unwrap().unwrap().id;
-    assert_ne!(winner_id, loser_id);
-
-    // Plain LWW config apply CANNOT dislodge the newer local challenge: the
-    // winner slot loses last-writer-wins and is skipped. This is precisely the
-    // permanent split-brain the server's conflict signal exists to break.
-    b.apply_remote_config(winner_config.clone(), epoch(&b))
-        .expect("lww apply");
-    assert_eq!(
-        b.active_challenge().unwrap().unwrap().id,
-        loser_id,
-        "LWW must not switch when the local stamp is newer"
-    );
-
-    // Force-adopt (what the client does on active_challenge_conflict): the
-    // loser adopts the winner regardless of stamp and archives its own.
-    b.adopt_active_challenge(winner_config, winner_id.clone())
-        .expect("adopt");
-    let active = b.active_challenge().unwrap().unwrap();
-    assert_eq!(active.id, winner_id);
-    assert!(active.active);
-
-    // Idempotent: adopting again is a no-op.
-    b.adopt_active_challenge(a.export_config_state().expect("cfg2"), winner_id.clone())
-        .expect("adopt2");
-    assert_eq!(b.active_challenge().unwrap().unwrap().id, winner_id);
-}
-
-#[test]
-fn apply_pull_batch_applies_events_and_advances_cursor_atomically() {
-    let (_da, a) = store_a();
-    log_mixed_day(&a);
-    let (_db, b) = open_store();
-    b.apply_remote_config(a.export_config_state().expect("cfg"), epoch(&b))
-        .expect("apply cfg");
-
-    let batch = a.pending_events(CTX.into(), 10_000).expect("pending");
-    assert_eq!(b.last_server_seq(CTX.into()).expect("seq0"), 0);
-
-    // One call applies the batch AND advances the cursor (same transaction).
-    let pulled = b
-        .apply_pull_batch(CTX.into(), batch.clone(), 7, epoch(&b))
-        .expect("batch");
-    assert_eq!(pulled.outcome, SyncOutcome::Applied);
-    assert_eq!(pulled.inserted as usize, batch.len());
-    assert_eq!(
-        b.last_server_seq(CTX.into()).expect("seq1"),
-        7,
-        "cursor advanced with the batch"
-    );
-
-    // Replaying the same batch inserts nothing (uuid dedup) but still moves the
-    // cursor — the two effects never come apart.
-    let pulled2 = b
-        .apply_pull_batch(CTX.into(), batch, 9, epoch(&b))
-        .expect("batch2");
-    assert_eq!(pulled2.outcome, SyncOutcome::Applied);
-    assert_eq!(pulled2.inserted, 0);
-    assert_eq!(b.last_server_seq(CTX.into()).expect("seq2"), 9);
 }
 
 /// The full Finding-1 contract from the loser's side: after adopting the
@@ -785,6 +689,10 @@ fn loser_adopts_winner_converges_and_archives_its_original() {
         .log_water(999, at("2026-07-04", 9, 0), None)
         .expect("l water");
     assert_ne!(winner_id, loser_id);
+
+    // The older config alone cannot dislodge the newer local challenge.
+    apply_config(&l, winner.config_json.clone());
+    assert_eq!(l.active_challenge().unwrap().unwrap().id, loser_id);
 
     // The response acknowledges the loser's push and delivers the older
     // winner's config and history together.
@@ -859,225 +767,100 @@ fn loser_adopts_winner_converges_and_archives_its_original() {
     assert_eq!(book(&l), "Newer book");
 }
 
-/// Builds store A with a challenge and a fully-logged day, then snapshots the
-/// account's server-held state: the config block plus A's own events (which the
-/// server would hold at server_seq 1..=n). Returns `(dir, store, config,
-/// events, max_seq)`. The dir must outlive the store (temp db).
-fn logged_a_with_server_snapshot() -> (TempDir, Arc<DromeStore>, String, Vec<WireEvent>, i64) {
-    let (dir, a) = store_a();
+/// Sync once before a reset, retaining what the server can send back under
+/// the store's new device ID.
+fn synced_store() -> (TempDir, Arc<DromeStore>, SyncResponseChanges) {
+    let (dir, store) = store_a();
     let day = "2026-07-04";
-    a.log_water(2_000, at(day, 8, 0), None).expect("water");
-    a.log_reading("Deep Work".into(), 20, at(day, 20, 0), None)
+    store.log_water(2_000, at(day, 8, 0), None).expect("water");
+    store
+        .log_reading("Deep Work".into(), 20, at(day, 20, 0), None)
         .expect("read");
-    let config = a.export_config_state().expect("server config");
-    let events = a.pending_events(CTX.into(), 10_000).expect("server events");
-    let max_seq = events.len() as i64;
-    (dir, a, config, events, max_seq)
+
+    let prepared = store.prepare_sync(CTX.into(), 10_000).unwrap();
+    let history = SyncResponseChanges {
+        new_last_server_seq: prepared.events.len() as i64,
+        events: prepared.events,
+        ..config_response(prepared.config_json)
+    };
+    let uploaded = SyncResponseChanges {
+        acked_uuids: history
+            .events
+            .iter()
+            .map(|event| event.uuid.clone())
+            .collect(),
+        events: vec![],
+        ..history.clone()
+    };
+    let result = store
+        .apply_sync_response(prepared.local_context, uploaded)
+        .unwrap();
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    (dir, store, history)
 }
 
-/// Models drome-server's active-challenge pull: return the account's events
-/// whose server_seq is strictly greater than the client's cursor. Here the
-/// whole log is seq 1..=max_seq, so any cursor below max_seq gets everything
-/// and a cursor at/above it gets nothing.
-fn server_pull(events: &[WireEvent], max_seq: i64, cursor: i64) -> Vec<WireEvent> {
-    if cursor < max_seq {
-        events.to_vec()
-    } else {
-        Vec::new()
-    }
-}
-
-/// THE regression test for the proven reset/sync data-loss race
-/// (docs/PHASE2.md, sync/reset epoch invariant). A local "Start over" mid
-/// round-trip must invalidate the round-trip's stale tail writes, and a clean
-/// sync afterwards must recover the full server-held history.
-///
-/// Without the epoch gate this FAILS: the stale `apply_pull_batch(ctx, [], 2)`
-/// drags the pull cursor to 2, so the next clean pull (`server_seq > 2`) returns
-/// nothing and the day is silently, permanently empty. (Confirmed by making
-/// `bump_reset_epoch` a no-op: the cursor-stays-0 assertion trips and the day
-/// comes back empty.)
 #[test]
-fn reset_epoch_invalidates_stale_round_trip_tail_then_clean_sync_recovers() {
+fn reset_epoch_invalidates_stale_round_trip_then_clean_sync_recovers() {
     let now = at("2026-07-04", 22, 0);
     let day = "2026-07-04";
-    let (_da, a, config, events, max_seq) = logged_a_with_server_snapshot();
-    assert_eq!(max_seq, 2, "A pushed exactly its two logged events");
+    let (_dir, store, history) = synced_store();
+    let before = store.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert_eq!(before.last_server_seq, 2);
+    assert!(before.events.is_empty());
+    let pre_day = store.day_state(day.into(), now).unwrap();
+    let pre_summary = store.summary(now).unwrap();
 
-    // A has already synced through seq 2 — its cursor mirrors the server max.
-    assert_eq!(
-        a.set_last_server_seq(CTX.into(), max_seq, epoch(&a))
-            .expect("prime cursor"),
-        SyncOutcome::Applied
-    );
-
-    // The truth we must not lose.
-    let pre_day = a.day_state(day.into(), now).expect("pre day");
-    let pre_summary = a.summary(now).expect("pre summary");
-    assert_eq!(pre_day.water_ml, 2_000);
-    assert_eq!(pre_day.reading_pages, 20);
-
-    // 1. A sync round-trip begins and captures the epoch in effect NOW.
-    let captured = a.current_reset_epoch().expect("capture epoch");
-    // 2. The POST completes; its tail — ack + config + pull-cursor advance to 2
-    //    (an EMPTY pull batch: A's own events are self-echoes, so the server
-    //    returned nothing) — is held in memory, about to be applied.
-    let tail_uuids: Vec<String> = events.iter().map(|e| e.uuid.clone()).collect();
-
-    // 3. Before the tail lands, the user taps "Start over".
-    a.reset_all_data().expect("reset");
-    assert!(a.active_challenge().expect("q").is_none());
-    assert_eq!(a.last_server_seq(CTX.into()).expect("cursor zeroed"), 0);
-
-    // 4. The stale tail now lands carrying the PRE-reset epoch: every write is
-    //    a no-op — the reset bumped the epoch out from under it.
-    assert_eq!(
-        a.ack_pushed(CTX.into(), tail_uuids, captured).expect("ack"),
-        SyncOutcome::StaleReset
-    );
-    assert_eq!(
-        a.apply_remote_config(config.clone(), captured)
-            .expect("cfg"),
-        SyncOutcome::StaleReset
-    );
-    let stale = a
-        .apply_pull_batch(CTX.into(), Vec::new(), max_seq, captured)
-        .expect("stale pull");
+    // The server omitted this device's own events. Its in-flight response
+    // still carries the old cursor and config when Start over runs.
+    let old_response = SyncResponseChanges {
+        events: vec![],
+        ..history.clone()
+    };
+    store.reset_all_data().unwrap();
+    let stale = store
+        .apply_sync_response(before.local_context, old_response)
+        .unwrap();
     assert_eq!(stale.outcome, SyncOutcome::StaleReset);
     assert_eq!(stale.inserted, 0);
-    // THE FIX: the stale tail did NOT resurrect the pre-reset pull cursor.
-    assert_eq!(
-        a.last_server_seq(CTX.into()).expect("cursor after stale"),
-        0,
-        "stale tail must not drag the cursor forward past the reset"
-    );
+    assert!(store.active_challenge().unwrap().is_none());
 
-    // 5. A clean sync starts fresh (post-reset epoch), pulls from cursor 0, and
-    //    recovers everything the server still holds.
-    let fresh = a.current_reset_epoch().expect("fresh epoch");
-    assert_ne!(fresh, captured, "reset bumped the epoch");
-    assert_eq!(
-        a.apply_remote_config(config, fresh).expect("clean cfg"),
-        SyncOutcome::Applied
-    );
-    let cursor = a.last_server_seq(CTX.into()).expect("cursor");
-    let recovered = a
-        .apply_pull_batch(
-            CTX.into(),
-            server_pull(&events, max_seq, cursor),
-            max_seq,
-            fresh,
-        )
-        .expect("clean pull");
+    let fresh = store.prepare_sync(CTX.into(), 10_000).unwrap();
+    assert_eq!(fresh.last_server_seq, 0);
+    assert_ne!(fresh.device_id, before.device_id);
+    let recovered = store
+        .apply_sync_response(fresh.local_context, history)
+        .unwrap();
     assert_eq!(recovered.outcome, SyncOutcome::Applied);
-    assert_eq!(recovered.inserted, 2, "both events re-pulled and applied");
-
-    // History fully recovered: identical day + summary, never an empty day.
-    assert_eq!(a.day_state(day.into(), now).expect("post day"), pre_day);
-    assert_eq!(a.summary(now).expect("post summary"), pre_summary);
+    assert_eq!(recovered.inserted, 2);
+    assert_eq!(store.day_state(day.into(), now).unwrap(), pre_day);
+    assert_eq!(store.summary(now).unwrap(), pre_summary);
 }
 
-/// Two "Start over"s back to back: the epoch is monotonic, so a tail captured
-/// before EITHER reset is stale, and a clean sync at the current epoch still
-/// recovers.
 #[test]
 fn two_resets_in_a_row_still_recover() {
-    let now = at("2026-07-04", 22, 0);
-    let day = "2026-07-04";
-    let (_da, a, config, events, max_seq) = logged_a_with_server_snapshot();
-    a.set_last_server_seq(CTX.into(), max_seq, epoch(&a))
-        .expect("prime cursor");
-    let pre_day = a.day_state(day.into(), now).expect("pre day");
+    let (_dir, store, history) = synced_store();
+    let before = store.prepare_sync(CTX.into(), 0).unwrap();
+    store.reset_all_data().unwrap();
+    let between = store.prepare_sync(CTX.into(), 0).unwrap();
+    store.reset_all_data().unwrap();
+    let fresh = store.prepare_sync(CTX.into(), 0).unwrap();
+    assert!(before.local_context.reset_epoch < between.local_context.reset_epoch);
+    assert!(between.local_context.reset_epoch < fresh.local_context.reset_epoch);
 
-    let before_first = a.current_reset_epoch().expect("e0");
-    a.reset_all_data().expect("reset 1");
-    let between = a.current_reset_epoch().expect("e1");
-    a.reset_all_data().expect("reset 2");
-    let after_second = a.current_reset_epoch().expect("e2");
-    assert!(
-        before_first < between && between < after_second,
-        "reset epoch is strictly monotonic across resets"
-    );
-    assert_eq!(a.last_server_seq(CTX.into()).expect("cursor"), 0);
-
-    // A tail captured before the FIRST reset AND one captured between the two
-    // are both stale now.
-    assert_eq!(
-        a.apply_pull_batch(CTX.into(), Vec::new(), max_seq, before_first)
-            .expect("stale-0")
-            .outcome,
-        SyncOutcome::StaleReset
-    );
-    assert_eq!(
-        a.apply_pull_batch(CTX.into(), Vec::new(), max_seq, between)
-            .expect("stale-1")
-            .outcome,
-        SyncOutcome::StaleReset
-    );
-    assert_eq!(
-        a.last_server_seq(CTX.into()).expect("cursor still 0"),
-        0,
-        "neither stale tail moved the cursor"
-    );
-
-    // Clean sync at the current epoch recovers the full history.
-    let fresh = a.current_reset_epoch().expect("fresh");
-    a.apply_remote_config(config, fresh).expect("clean cfg");
-    let cursor = a.last_server_seq(CTX.into()).expect("cursor");
-    let recovered = a
-        .apply_pull_batch(
-            CTX.into(),
-            server_pull(&events, max_seq, cursor),
-            max_seq,
-            fresh,
-        )
-        .expect("clean pull");
+    for old in [before, between] {
+        let result = store
+            .apply_sync_response(old.local_context, history.clone())
+            .unwrap();
+        assert_eq!(result.outcome, SyncOutcome::StaleReset);
+        assert_eq!(result.inserted, 0);
+    }
+    assert_eq!(store.prepare_sync(CTX.into(), 0).unwrap(), fresh);
+    assert_eq!(fresh.last_server_seq, 0);
+    let recovered = store
+        .apply_sync_response(fresh.local_context, history)
+        .unwrap();
     assert_eq!(recovered.outcome, SyncOutcome::Applied);
     assert_eq!(recovered.inserted, 2);
-    assert_eq!(a.day_state(day.into(), now).expect("post day"), pre_day);
-}
-
-/// A reset with NO in-flight round-trip: the ordinary "Start over" path still
-/// recovers the account's history on the next clean sync (the reset re-mints
-/// the device id so the server stops treating its events as self-echoes).
-#[test]
-fn reset_with_no_in_flight_round_trip_recovers() {
-    let now = at("2026-07-04", 22, 0);
-    let day = "2026-07-04";
-    let (_da, a, config, events, max_seq) = logged_a_with_server_snapshot();
-    a.set_last_server_seq(CTX.into(), max_seq, epoch(&a))
-        .expect("prime cursor");
-    let pre_day = a.day_state(day.into(), now).expect("pre day");
-    let pre_summary = a.summary(now).expect("pre summary");
-
-    a.reset_all_data().expect("reset");
-    assert!(a.active_challenge().expect("q").is_none());
-
-    // Straight into a clean sync at the fresh epoch — no stale tail at all.
-    let fresh = a.current_reset_epoch().expect("fresh");
-    assert_eq!(
-        a.apply_remote_config(config, fresh).expect("cfg"),
-        SyncOutcome::Applied
-    );
-    let cursor = a.last_server_seq(CTX.into()).expect("cursor");
-    let recovered = a
-        .apply_pull_batch(
-            CTX.into(),
-            server_pull(&events, max_seq, cursor),
-            max_seq,
-            fresh,
-        )
-        .expect("pull");
-    assert_eq!(recovered.outcome, SyncOutcome::Applied);
-    assert_eq!(recovered.inserted, 2);
-    assert_eq!(a.day_state(day.into(), now).expect("post day"), pre_day);
-    assert_eq!(a.summary(now).expect("post summary"), pre_summary);
-}
-
-/// A store's current reset epoch (0 until its first reset) — the value a sync
-/// round-trip captures at its start and threads into its tail writes.
-fn epoch(store: &DromeStore) -> i64 {
-    store.current_reset_epoch().expect("reset epoch")
 }
 
 fn book(store: &DromeStore) -> String {
