@@ -1,12 +1,16 @@
 package day.drome.app.account
 
+import day.drome.core.DromeCoreClient
+import day.drome.core.MockDromeCore
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -16,6 +20,98 @@ class AccountRepositoryTest {
 
     @Before fun startServer() = server.start()
     @After fun stopServer() = server.shutdown()
+
+    @Test fun signInKeepsTheLocalChallengeOwnerAfterSignOut() = runTest {
+        val owner = MemoryOwnerStore()
+        val account = repo(MemoryStore(), owner)
+        enqueueSession(1L)
+
+        assertEquals(1L, account.verify("owner@example.test", "123456").accountId)
+        account.signOut()
+
+        assertNull(account.current())
+        assertEquals(1L, owner.read())
+    }
+
+    @Test fun differentAccountCannotKeepASessionForAnOwnedChallenge() = runTest {
+        val owner = MemoryOwnerStore(1L)
+        val core = MockDromeCore()
+        val account = repo(MemoryStore(), owner, core)
+        enqueueSession(2L)
+
+        val failure = runCatching { account.verify("other@example.test", "123456") }.exceptionOrNull()
+
+        assertTrue(failure is AccountRepository.LocalChallengeAccountMismatch)
+        assertNull(account.current())
+        assertNull(account.validAccessToken())
+        assertNotNull(core.activeChallenge())
+        assertEquals(1L, owner.read())
+
+        enqueueSession(1L)
+        assertEquals(1L, account.verify("owner@example.test", "123456").accountId)
+        assertEquals("test-access", account.validAccessToken())
+    }
+
+    @Test fun accountLinkChecksTheChallengeOwnerBeforeKeepingTheSession() = runTest {
+        val owner = MemoryOwnerStore(1L)
+        val account = repo(MemoryStore(), owner)
+        enqueueSession(2L)
+
+        val failure = runCatching { account.attach("LINKCODE", "other@example.test", "123456") }.exceptionOrNull()
+
+        assertTrue(failure is AccountRepository.LocalChallengeAccountMismatch)
+        assertNull(account.current())
+        assertEquals(1L, owner.read())
+    }
+
+    @Test fun existingSessionRecordsTheOwnerOnRestore() = runTest {
+        val owner = MemoryOwnerStore()
+        val account = repo(MemoryStore(expired), owner)
+
+        assertEquals(expired, account.current())
+        assertEquals(expired.accountId, owner.read())
+    }
+
+    @Test fun signedOutStartOverReleasesTheOwnerAfterWipingTheChallenge() = runTest {
+        val owner = MemoryOwnerStore(1L)
+        val core = MockDromeCore()
+        val account = repo(MemoryStore(), owner, core)
+
+        account.resetLocalData()
+
+        assertNull(core.activeChallenge())
+        assertNull(owner.read())
+
+        enqueueSession(2L)
+        assertEquals(2L, account.verify("new@example.test", "123456").accountId)
+        assertEquals(2L, owner.read())
+    }
+
+    @Test fun signedInStartOverKeepsTheOwner() = runTest {
+        val owner = MemoryOwnerStore(1L)
+        val core = MockDromeCore()
+        val account = repo(MemoryStore(expired), owner, core)
+
+        account.resetLocalData()
+
+        assertNull(core.activeChallenge())
+        assertEquals(1L, owner.read())
+        assertEquals(expired, account.current())
+    }
+
+    @Test fun failedStartOverKeepsTheOwner() = runTest {
+        val owner = MemoryOwnerStore(1L)
+        val core = object : DromeCoreClient by MockDromeCore() {
+            override suspend fun resetAllData() = error("Reset failed")
+        }
+        val account = repo(MemoryStore(), owner, core)
+
+        val failure = runCatching { account.resetLocalData() }.exceptionOrNull()
+
+        assertEquals("Reset failed", failure?.message)
+        assertNotNull(core.activeChallenge())
+        assertEquals(1L, owner.read())
+    }
 
     @Test fun transientRefreshFailureDoesNotSignOut() = runTest {
         server.enqueue(
@@ -100,7 +196,19 @@ class AccountRepositoryTest {
         assertEquals(live, store.session)
     }
 
-    private fun repo(store: MemoryStore) = AccountRepository(DromeApi(server.url("/").toString()), store)
+    private fun enqueueSession(accountId: Long) {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"account_id":$accountId,"access_token":"test-access","refresh_token":"test-refresh","expires_at_epoch":4102444800}""",
+            ),
+        )
+    }
+
+    private fun repo(
+        store: MemoryStore,
+        owner: MemoryOwnerStore = MemoryOwnerStore(),
+        core: DromeCoreClient = MockDromeCore(),
+    ) = AccountRepository(DromeApi(server.url("/").toString()), store, owner, core)
 }
 
 private class MemoryStore(var session: SessionTokens? = null) : SessionStore {
@@ -110,5 +218,12 @@ private class MemoryStore(var session: SessionTokens? = null) : SessionStore {
     }
     override suspend fun clear() {
         session = null
+    }
+}
+
+private class MemoryOwnerStore(private var accountId: Long? = null) : LocalChallengeOwnerStore {
+    override fun read() = accountId
+    override suspend fun write(accountId: Long?) {
+        this.accountId = accountId
     }
 }

@@ -20,6 +20,7 @@ import day.drome.app.account.DromeApi
 import day.drome.app.account.GroupSummary
 import day.drome.app.account.GroupsRepository
 import day.drome.app.account.GroupDetail
+import day.drome.app.account.LocalChallengeOwnerPreferences
 import day.drome.app.account.PendingNudge
 import day.drome.app.account.TokenVault
 import day.drome.core.SyncEngine
@@ -91,10 +92,12 @@ class AppViewModel @JvmOverloads constructor(
     private val core: DromeCoreClient = DromeCoreProvider.get(application),
 ) : AndroidViewModel(application), DromeActions {
     private val api = DromeApi("https://drome.day")
-    private val account = AccountRepository(api, TokenVault(application))
+    private val account = AccountRepository(api, TokenVault(application), LocalChallengeOwnerPreferences(application), core)
     private val groups = GroupsRepository(api, account)
     private val sync = SyncEngine(core, api, account)
     private val mutationQueue = Mutex()
+    // Keep each sync in the session that selected its account context.
+    private val accountSyncGate = Mutex()
     private val _state = MutableStateFlow(AppUiState())
     val state = _state.asStateFlow()
     private val _events = MutableSharedFlow<AppEvent>(extraBufferCapacity = 8)
@@ -144,16 +147,27 @@ class AppViewModel @JvmOverloads constructor(
 
     override fun requestEmailCode(email: String) = viewModelScope.launch(errors) {
         account.requestCode(email)
-        _state.value = _state.value.copy(codeRequestedFor = email.trim())
+        _state.value = _state.value.copy(codeRequestedFor = email.trim(), error = null)
         _events.emit(AppEvent.Message("Check your email for a six-digit code."))
     }
 
     override fun verifyEmailCode(email: String, code: String, linkCode: String?) = viewModelScope.launch(errors) {
-        val session = if (linkCode.isNullOrBlank()) account.verify(email, code) else account.attach(linkCode, email, code)
-        _state.value = _state.value.copy(accountId = session.accountId, codeRequestedFor = null)
-        sync.syncNow("account:${session.accountId}")
-        refreshGroups()
-        mutationQueue.withLock { reload() }
+        accountSyncGate.withLock {
+            val session = mutationQueue.withLock verify@{
+                val verified = try {
+                    if (linkCode.isNullOrBlank()) account.verify(email, code) else account.attach(linkCode, email, code)
+                } catch (error: AccountRepository.LocalChallengeAccountMismatch) {
+                    // The code was consumed. Return to email entry so the owner can sign in.
+                    _state.value = _state.value.copy(codeRequestedFor = null, error = error.message)
+                    return@verify null
+                }
+                _state.value = _state.value.copy(accountId = verified.accountId, codeRequestedFor = null, error = null)
+                verified
+            } ?: return@withLock
+            sync.syncNow("account:${session.accountId}")
+            refreshGroups()
+            mutationQueue.withLock { reload() }
+        }
     }
 
     override fun issueAccountLinkCode() = viewModelScope.launch(errors) {
@@ -161,8 +175,12 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     override fun signOut() = viewModelScope.launch(errors) {
-        account.signOut()
-        _state.value = _state.value.copy(accountId = null, groups = emptyList(), codeRequestedFor = null)
+        accountSyncGate.withLock {
+            mutationQueue.withLock {
+                account.signOut()
+                _state.value = _state.value.copy(accountId = null, groups = emptyList(), codeRequestedFor = null)
+            }
+        }
     }
 
     override fun refreshGroups() = viewModelScope.launch(errors) {
@@ -205,7 +223,7 @@ class AppViewModel @JvmOverloads constructor(
         _events.emit(AppEvent.Message("Backup restored."))
     }
     override fun resetAllData() = mutate {
-        core.resetAllData()
+        account.resetLocalData()
         _events.emit(AppEvent.Message("Local data reset."))
     }
 
@@ -216,7 +234,9 @@ class AppViewModel @JvmOverloads constructor(
         }
         ReminderScheduler.reschedule(getApplication())
         DromeWidget().updateAll(getApplication())
-        account.current()?.let { session -> runCatching { sync.syncNow("account:${session.accountId}") } }
+        accountSyncGate.withLock {
+            account.current()?.let { session -> runCatching { sync.syncNow("account:${session.accountId}") } }
+        }
     }
 
     private suspend fun publish(result: LogResult, suppressChug: Boolean = false) {
