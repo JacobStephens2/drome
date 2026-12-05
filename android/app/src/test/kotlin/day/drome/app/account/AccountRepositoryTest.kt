@@ -90,19 +90,22 @@ class AccountRepositoryTest {
     }
 
     @Test fun failedSessionPersistenceDoesNotClaimTheLocalChallenge() = runTest {
-        val owner = MemoryOwnerStore()
-        val store = object : SessionStore {
-            override suspend fun read(): SessionTokens? = null
-            override suspend fun replace(tokens: SessionTokens) = error("Session storage failed")
-            override suspend fun clear() = Unit
+        val owner = object : LocalChallengeOwnerStore {
+            private var accountId: Long? = null
+
+            override fun read() = accountId
+            override suspend fun write(accountId: Long?) {
+                this.accountId = accountId
+                if (accountId != null) error("Owner storage failed")
+            }
         }
         val core = MockDromeCore()
-        val account = AccountRepository(DromeApi(server.url("/").toString()), store, owner, core)
+        val account = AccountRepository(DromeApi(server.url("/").toString()), MemoryStore(), owner, core)
         enqueueSession(2L)
 
         val failure = runCatching { account.verify("first@example.test", "123456") }.exceptionOrNull()
 
-        assertEquals("Session storage failed", failure?.message)
+        assertEquals("Owner storage failed", failure?.message)
         assertNull(account.current())
         assertNotNull(core.activeChallenge())
         assertNull(owner.read())
