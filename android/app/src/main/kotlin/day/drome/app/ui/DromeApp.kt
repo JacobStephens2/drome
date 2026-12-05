@@ -390,11 +390,11 @@ private fun BackfillDialog(onDismiss: () -> Unit, onSave: (BackfilledDay) -> Uni
 @Composable
 internal fun GroupsScreen(state: AppUiState, model: DromeActions) {
     var email by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
+    var code by remember(state.codeRequestedFor) { mutableStateOf("") }
     var groupName by remember { mutableStateOf("") }
     var displayName by remember { mutableStateOf("") }
     var inviteCode by remember { mutableStateOf("") }
-    var accountLinkCode by remember { mutableStateOf("") }
+    var accountLinkCode by remember(state.codeRequestedFor) { mutableStateOf("") }
     LaunchedEffect(state.accountId) { if (state.accountId != null) model.refreshGroups() }
     LazyColumn(contentPadding = PaddingValues(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Text("Friend groups", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Black) }

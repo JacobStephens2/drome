@@ -3,8 +3,10 @@ package day.drome.app.account
 import day.drome.core.AccessTokenProvider
 import day.drome.core.DromeCoreClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.time.Instant
 
 class AccountRepository internal constructor(
@@ -12,6 +14,7 @@ class AccountRepository internal constructor(
     private val vault: SessionStore,
     private val owner: LocalChallengeOwnerStore,
     private val core: DromeCoreClient,
+    private val challengeMutationGate: Mutex = Mutex(),
 ) : AccessTokenProvider {
     private val sessionGate = Mutex()
 
@@ -34,15 +37,25 @@ class AccountRepository internal constructor(
     suspend fun attach(linkCode: String, email: String, code: String): SessionTokens =
         keepSession(api.attachEmail(linkCode, email.trim(), code.trim()))
 
-    private suspend fun keepSession(session: SessionTokens): SessionTokens = sessionGate.withLock {
-        val ownerId = owner.read() ?: readSessionAndRecordOwner()?.accountId
-        if (ownerId != null && ownerId != session.accountId && core.activeChallenge() != null) {
-            throw LocalChallengeAccountMismatch()
+    private suspend fun keepSession(session: SessionTokens): SessionTokens = challengeMutationGate.withLock {
+        sessionGate.withLock {
+            val ownerId = owner.read() ?: readSessionAndRecordOwner()?.accountId
+            if (ownerId != null && ownerId != session.accountId && core.activeChallenge() != null) {
+                throw LocalChallengeAccountMismatch()
+            }
+            val ownerChanged = ownerId != session.accountId
+            try {
+                // Bind the challenge before sync or any other caller can use the new session.
+                if (ownerChanged) owner.write(session.accountId)
+                vault.replace(session)
+            } catch (error: Exception) {
+                if (ownerChanged) withContext(NonCancellable) {
+                    runCatching { owner.write(ownerId) }.onFailure(error::addSuppressed)
+                }
+                throw error
+            }
+            session
         }
-        // Bind the challenge before sync or any other caller can use the new session.
-        if (ownerId != session.accountId) owner.write(session.accountId)
-        vault.replace(session)
-        session
     }
 
     suspend fun issueLinkCode(): String =

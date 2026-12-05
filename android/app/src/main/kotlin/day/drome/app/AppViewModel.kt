@@ -87,15 +87,22 @@ interface DromeActions {
     fun resetAllData(): Any? = null
 }
 
-class AppViewModel @JvmOverloads constructor(
+class AppViewModel internal constructor(
     application: Application,
-    private val core: DromeCoreClient = DromeCoreProvider.get(application),
+    private val core: DromeCoreClient,
+    private val api: DromeApi,
 ) : AndroidViewModel(application), DromeActions {
-    private val api = DromeApi("https://drome.day")
-    private val account = AccountRepository(api, TokenVault(application), LocalChallengeOwnerPreferences(application), core)
+    @JvmOverloads constructor(
+        application: Application,
+        core: DromeCoreClient = DromeCoreProvider.get(application),
+    ) : this(application, core, DromeApi("https://drome.day"))
+
+    private val mutationQueue = Mutex()
+    private val account = AccountRepository(
+        api, TokenVault(application), LocalChallengeOwnerPreferences(application), core, mutationQueue,
+    )
     private val groups = GroupsRepository(api, account)
     private val sync = SyncEngine(core, api, account)
-    private val mutationQueue = Mutex()
     // Keep each sync in the session that selected its account context.
     private val accountSyncGate = Mutex()
     private val _state = MutableStateFlow(AppUiState())
@@ -153,17 +160,18 @@ class AppViewModel @JvmOverloads constructor(
 
     override fun verifyEmailCode(email: String, code: String, linkCode: String?) = viewModelScope.launch(errors) {
         accountSyncGate.withLock {
-            val session = mutationQueue.withLock verify@{
-                val verified = try {
-                    if (linkCode.isNullOrBlank()) account.verify(email, code) else account.attach(linkCode, email, code)
-                } catch (error: AccountRepository.LocalChallengeAccountMismatch) {
-                    // The code was consumed. Return to email entry so the owner can sign in.
+            val session = try {
+                if (linkCode.isNullOrBlank()) account.verify(email, code) else account.attach(linkCode, email, code)
+            } catch (error: AccountRepository.LocalChallengeAccountMismatch) {
+                // The code was consumed. Return to email entry so the owner can sign in.
+                mutationQueue.withLock {
                     _state.value = _state.value.copy(codeRequestedFor = null, error = error.message)
-                    return@verify null
                 }
-                _state.value = _state.value.copy(accountId = verified.accountId, codeRequestedFor = null, error = null)
-                verified
-            } ?: return@withLock
+                return@withLock
+            }
+            mutationQueue.withLock {
+                _state.value = _state.value.copy(accountId = session.accountId, codeRequestedFor = null, error = null)
+            }
             sync.syncNow("account:${session.accountId}")
             refreshGroups()
             mutationQueue.withLock { reload() }
