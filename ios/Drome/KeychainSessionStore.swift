@@ -21,6 +21,7 @@ final class KeychainSessionStore: SessionStore {
     /// might store; a single fixed account key means one session at a time.
     private let service: String
     private let account = "session"
+    private var pendingClearKey: String { "\(service).pendingClear" }
 
     init(service: String = "day.drome.app.session") {
         self.service = service
@@ -43,11 +44,16 @@ final class KeychainSessionStore: SessionStore {
         guard status == errSecSuccess else {
             throw KeychainError.unexpectedStatus(status)
         }
+        UserDefaults.standard.removeObject(forKey: pendingClearKey)
     }
 
     /// The stored session, or nil when signed out (or on any read failure —
     /// a corrupt/unreadable item is treated as no session, never a crash).
     func load() -> SessionTokens? {
+        if UserDefaults.standard.bool(forKey: pendingClearKey) {
+            clear()
+            return nil
+        }
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -62,7 +68,14 @@ final class KeychainSessionStore: SessionStore {
 
     /// Removes the session (sign out / delete account). Idempotent.
     func clear() {
-        SecItemDelete(baseQuery as CFDictionary)
+        // Remember the sign-out if the Keychain is temporarily unavailable.
+        // The flag has no credentials or account metadata. Restore will retry
+        // the removal without returning the old item.
+        UserDefaults.standard.set(true, forKey: pendingClearKey)
+        let status = SecItemDelete(baseQuery as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound {
+            UserDefaults.standard.removeObject(forKey: pendingClearKey)
+        }
     }
 
     private var baseQuery: [String: Any] {

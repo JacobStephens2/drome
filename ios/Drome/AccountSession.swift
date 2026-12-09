@@ -138,6 +138,7 @@ final class AccountSession {
             defer {
                 if identity == expected { refreshTask = nil }
             }
+            _ = try currentCredentials(in: expected)
 
             var rotated: SessionTokens
             do {

@@ -61,12 +61,10 @@ struct GroupDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Leave group", role: .destructive) {
-                let identity = appModel.accountSessionIdentity
-                Task {
-                    guard appModel.accountSessionIdentity == identity else { return }
-                    if await appModel.leaveGroup(id: groupId), appModel.accountSessionIdentity == identity {
-                        dismiss()
-                    }
+                appModel.performGroupIntent {
+                    await appModel.leaveGroup(id: groupId)
+                } onCompletion: { left in
+                    if left { dismiss() }
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -194,13 +192,10 @@ struct GroupDetailView: View {
     private func nudgeButton(_ member: GroupMember) -> some View {
         let didNudge = nudged.contains(member.handle)
         return Button {
-            let identity = appModel.accountSessionIdentity
-            Task {
-                guard appModel.accountSessionIdentity == identity else { return }
-                if await appModel.nudge(groupId: groupId, toMemberHandle: member.handle),
-                   appModel.accountSessionIdentity == identity {
-                    nudged.insert(member.handle)
-                }
+            appModel.performGroupIntent {
+                await appModel.nudge(groupId: groupId, toMemberHandle: member.handle)
+            } onCompletion: { sent in
+                if sent { nudged.insert(member.handle) }
             }
         } label: {
             Label(didNudge ? "Nudged" : "Nudge", systemImage: didNudge ? "checkmark" : "hand.wave")

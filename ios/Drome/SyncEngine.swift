@@ -58,18 +58,18 @@ final class SyncEngine {
     private let pushBatchLimit: UInt32 = 500
     private let debounceNanos: UInt64 = 400_000_000 // 0.4s
 
-    init(
+    init?(
         client: DromeCoreClient,
         api: DromeAPI,
         session: AccountSession,
-        context: String,
         appModel: AppModel
     ) {
+        guard let account = session.account else { return nil }
         self.client = client
         self.api = api
         self.session = session
         self.sessionIdentity = session.identity
-        self.context = context
+        self.context = String(account.id)
         self.appModel = appModel
     }
 

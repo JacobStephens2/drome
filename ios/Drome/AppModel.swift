@@ -222,7 +222,7 @@ final class AppModel {
         if localDataOwnerAccountId == nil {
             setLocalDataOwner(accountId)
         }
-        startAccountSync(accountId: accountId)
+        activateAccountSession()
         refreshEntitlementSnapshot()
         refreshGroupsAndNudges()
     }
@@ -237,7 +237,8 @@ final class AppModel {
 
     /// Generates a fresh replay nonce, stashes the raw value, and returns the
     /// SHA-256 the AccountView hands to Apple as `request.nonce`.
-    func appleSignInRequestNonce() -> String {
+    func appleSignInRequestNonce(in identity: AccountSession.Identity) -> String? {
+        guard accountSessionIdentity == identity else { return nil }
         let nonce = AppleNonce.generate()
         pendingAppleRawNonce = nonce.raw
         return nonce.hashedForApple
@@ -246,7 +247,8 @@ final class AppModel {
     /// Completes Sign in with Apple: the AccountView passes the identity token
     /// (and a display label when Apple offered one); we bind it to the stashed
     /// raw nonce server-side.
-    func completeAppleSignIn(identityToken: String, label: String?) {
+    func completeAppleSignIn(identityToken: String, label: String?, in identity: AccountSession.Identity) {
+        guard accountSessionIdentity == identity else { return }
         guard let raw = pendingAppleRawNonce else {
             accountAlert = AccountAlert(
                 title: "Couldn't sign in",
@@ -259,7 +261,8 @@ final class AppModel {
     }
 
     /// Sign-in-with-Apple failed or was abandoned before an exchange.
-    func appleSignInFailed(_ message: String?) {
+    func appleSignInFailed(_ message: String?, in identity: AccountSession.Identity) {
+        guard accountSessionIdentity == identity else { return }
         pendingAppleRawNonce = nil
         if let message {
             accountAlert = AccountAlert(title: "Couldn't sign in", message: message)
@@ -367,7 +370,7 @@ final class AppModel {
             }
             try accountSession.install(auth.sessionTokens(label: label ?? "Signed in"))
             setLocalDataOwner(auth.accountId)
-            startAccountSync(accountId: auth.accountId)
+            activateAccountSession()
             let installed = accountSessionIdentity
             await fetchEntitlement(in: installed)
             guard accountSessionIdentity == installed else { return }
@@ -487,13 +490,12 @@ final class AppModel {
         Task { await fetchEntitlement(in: identity) }
     }
 
-    private func startAccountSync(accountId: Int64) {
+    private func activateAccountSession() {
         clearAccountPresentation()
         syncEngine = SyncEngine(
             client: client,
             api: api,
             session: accountSession,
-            context: String(accountId),
             appModel: self
         )
         syncEngine?.syncNow()
@@ -536,6 +538,21 @@ final class AppModel {
     }
 
     // MARK: - Group intents (Phase 2 — all guard on `signedIn`)
+
+    /// Keeps a view's async group operation and its completion in the session
+    /// in which the user started it.
+    func performGroupIntent<Value>(
+        _ intent: @escaping @MainActor () async -> Value,
+        onCompletion: @escaping @MainActor (Value) -> Void
+    ) {
+        let identity = accountSessionIdentity
+        Task {
+            guard accountSessionIdentity == identity else { return }
+            let result = await intent()
+            guard accountSessionIdentity == identity, !Task.isCancelled else { return }
+            onCompletion(result)
+        }
+    }
 
     /// Creates a group and refreshes the list. Returns the new group's ref
     /// (id/name/invite code) on success, or nil after setting `groupError`.

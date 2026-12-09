@@ -240,15 +240,13 @@ private struct CreateGroupSheet: View {
     }
 
     private func submit() {
-        let identity = appModel.accountSessionIdentity
         working = true
-        Task {
-            guard appModel.accountSessionIdentity == identity else { return }
-            let ref = await appModel.createGroup(
+        appModel.performGroupIntent {
+            await appModel.createGroup(
                 name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                 displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            guard appModel.accountSessionIdentity == identity else { return }
+        } onCompletion: { ref in
             working = false
             if let ref { created = ref } // else groupError alert shows
         }
@@ -338,15 +336,13 @@ private struct JoinGroupSheet: View {
     }
 
     private func submit() {
-        let identity = appModel.accountSessionIdentity
         working = true
-        Task {
-            guard appModel.accountSessionIdentity == identity else { return }
-            let ref = await appModel.joinGroup(
+        appModel.performGroupIntent {
+            await appModel.joinGroup(
                 code: code.trimmingCharacters(in: .whitespacesAndNewlines),
                 displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            guard appModel.accountSessionIdentity == identity else { return }
+        } onCompletion: { ref in
             working = false
             if ref != nil { dismiss() } // else groupError alert shows
         }

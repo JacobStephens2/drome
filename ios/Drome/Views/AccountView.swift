@@ -62,6 +62,7 @@ struct AccountView: View {
 
     @ViewBuilder
     private var signedOutContent: some View {
+        let identity = appModel.accountSessionIdentity
         Section {
             Text("Sync your challenge across devices and join friend groups. Free during beta.")
                 .font(.subheadline)
@@ -77,11 +78,12 @@ struct AccountView: View {
         Section {
             SignInWithAppleButton(.signIn) { request in
                 request.requestedScopes = [.fullName, .email]
-                request.nonce = appModel.appleSignInRequestNonce()
+                request.nonce = appModel.appleSignInRequestNonce(in: identity)
             } onCompletion: { result in
-                handleApple(result)
+                handleApple(result, in: identity)
             }
             .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
+            .id(identity)
             .frame(height: 48)
             .frame(maxWidth: .infinity)
             .listRowInsets(EdgeInsets())
@@ -290,22 +292,22 @@ struct AccountView: View {
 
     // MARK: - Sign in with Apple plumbing (AS types stay in this view)
 
-    private func handleApple(_ result: Result<ASAuthorization, Error>) {
+    private func handleApple(_ result: Result<ASAuthorization, Error>, in identity: AccountSession.Identity) {
         switch result {
         case .success(let authorization):
             guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
                   let tokenData = credential.identityToken,
                   let token = String(data: tokenData, encoding: .utf8) else {
-                appModel.appleSignInFailed("Apple didn't return an identity token. Please try again.")
+                appModel.appleSignInFailed("Apple didn't return an identity token. Please try again.", in: identity)
                 return
             }
-            appModel.completeAppleSignIn(identityToken: token, label: appleLabel(credential))
+            appModel.completeAppleSignIn(identityToken: token, label: appleLabel(credential), in: identity)
         case .failure(let error):
             // A user cancel isn't worth an alert.
             if (error as? ASAuthorizationError)?.code == .canceled {
-                appModel.appleSignInFailed(nil)
+                appModel.appleSignInFailed(nil, in: identity)
             } else {
-                appModel.appleSignInFailed("Sign in with Apple didn't complete. Please try again.")
+                appModel.appleSignInFailed("Sign in with Apple didn't complete. Please try again.", in: identity)
             }
         }
     }
