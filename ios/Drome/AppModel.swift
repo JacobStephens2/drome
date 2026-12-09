@@ -56,19 +56,22 @@ final class AppModel {
 
     // MARK: - Account & sync collaborators (Phase 2)
 
-    /// The server JSON client and the Keychain-backed session store. Injected
-    /// so tests/previews can swap them; defaults are production.
-    let api: DromeAPI
-    let keychain: KeychainSessionStore
+    private let api: DromeAPI
+    private let accountSession: AccountSession
 
     init(
         core: DromeCoreClient = MockDromeCore(),
         api: DromeAPI = DromeAPI(),
-        keychain: KeychainSessionStore = KeychainSessionStore()
+        keychain: KeychainSessionStore? = nil
     ) {
         self.client = core
         self.api = api
-        self.keychain = keychain
+        self.accountSession = AccountSession(store: keychain ?? KeychainSessionStore()) { refreshToken in
+            try await api.refresh(refreshToken: refreshToken).sessionTokens()
+        } isUnauthorized: { error in
+            if case DromeAPIError.unauthorized = error { return true }
+            return false
+        }
     }
 
     // MARK: - Cached projections
@@ -131,16 +134,15 @@ final class AppModel {
 
     /// Whether an account session exists (accounts are required only for sync
     /// and groups; all local features work signed out).
-    private(set) var signedIn = false
-    /// A non-sensitive display label for the signed-in account (email/name when
-    /// Apple offered one at first sign-in, else a generic label). NOT a token.
-    private(set) var accountLabel: String?
+    var signedIn: Bool { accountSession.account != nil }
+    var accountLabel: String? { accountSession.account.map { $0.label ?? "Signed in" } }
+    var accountSessionIdentity: AccountSession.Identity { accountSession.identity }
     /// The account's beta entitlement snapshot, fetched after sign-in.
     private(set) var entitlement: Entitlement?
 
     /// The signed-in account's opaque server id (not PII). Used only to mark
     /// "you" in a group and to never offer a self-nudge. Nil when signed out.
-    private(set) var accountId: Int64?
+    var accountId: Int64? { accountSession.account?.id }
 
     // MARK: - Groups (Phase 2 — opt-in; NO group calls when signed out)
 
@@ -212,18 +214,16 @@ final class AppModel {
     /// Restores a session persisted in the Keychain (called at launch). No-op
     /// when signed out. Kicks an initial sync and refreshes entitlement.
     func restoreAccountSession() {
-        guard let session = keychain.load() else { return }
-        accountLabel = session.label ?? "Signed in"
-        accountId = session.accountId
-        signedIn = true
+        guard !signedIn else { return }
+        accountSession.restore()
+        guard let accountId else { return }
         // Back-fill the owner for a session signed in before this binding
         // existed, so its local data stays bound to this account.
         if localDataOwnerAccountId == nil {
-            setLocalDataOwner(session.accountId)
+            setLocalDataOwner(accountId)
         }
-        makeSyncEngine(accountId: session.accountId)
-        syncEngine?.syncNow()
-        Task { await fetchEntitlement() }
+        startAccountSync(accountId: accountId)
+        refreshEntitlementSnapshot()
         refreshGroupsAndNudges()
     }
 
@@ -255,7 +255,7 @@ final class AppModel {
             return
         }
         pendingAppleRawNonce = nil
-        Task { await performSignIn(.apple(identityToken: identityToken, rawNonce: raw), label: label) }
+        beginSignIn(.apple(identityToken: identityToken, rawNonce: raw), label: label)
     }
 
     /// Sign-in-with-Apple failed or was abandoned before an exchange.
@@ -275,11 +275,15 @@ final class AppModel {
             accountAlert = AccountAlert(title: "Couldn't sign in", message: "Enter your email.")
             return
         }
+        let identity = accountSessionIdentity
         Task {
+            guard accountSessionIdentity == identity else { return }
             do {
                 try await api.authEmailRequest(email: email)
+                guard accountSessionIdentity == identity else { return }
                 awaitingCodeForEmail = email
             } catch {
+                guard accountSessionIdentity == identity else { return }
                 accountAlert = AccountAlert(title: "Couldn't sign in", message: accountErrorText(error))
             }
         }
@@ -294,7 +298,7 @@ final class AppModel {
             accountAlert = AccountAlert(title: "Couldn't sign in", message: "Enter the code from your email.")
             return
         }
-        Task { await performSignIn(.email(email: email, code: code), label: email) }
+        beginSignIn(.email(email: email, code: code), label: email)
     }
 
     /// Abandons an in-progress email sign-in (back button on code entry).
@@ -310,7 +314,7 @@ final class AppModel {
             accountAlert = AccountAlert(title: "Couldn't sign in", message: "Enter a dev account key.")
             return
         }
-        Task { await performSignIn(.dev(key: trimmed), label: "Dev: \(trimmed)") }
+        beginSignIn(.dev(key: trimmed), label: "Dev: \(trimmed)")
     }
     #endif
 
@@ -322,7 +326,15 @@ final class AppModel {
         #endif
     }
 
-    private func performSignIn(_ method: SignInMethod, label: String?) async {
+    private func beginSignIn(_ method: SignInMethod, label: String?) {
+        let identity = accountSessionIdentity
+        Task { await performSignIn(method, label: label, replacing: identity) }
+    }
+
+    private func performSignIn(
+        _ method: SignInMethod, label: String?, replacing identity: AccountSession.Identity
+    ) async {
+        guard accountSessionIdentity == identity else { return }
         do {
             let auth: AuthResponse
             switch method {
@@ -335,6 +347,7 @@ final class AppModel {
                 auth = try await api.authDev(accountKey: key)
             #endif
             }
+            guard accountSessionIdentity == identity else { return }
             // Cross-account guard: this phone keeps its local data across
             // sign-out, so attaching it to a DIFFERENT account would upload one
             // person's private challenge/events into another's account on the
@@ -352,25 +365,15 @@ final class AppModel {
                 )
                 return
             }
-            let resolvedLabel = label ?? "Signed in"
-            // The display label lives in the this-device Keychain item, never
-            // in cleartext UserDefaults (it can be a real email).
-            try keychain.save(SessionTokens(
-                accountId: auth.accountId,
-                accessToken: auth.accessToken,
-                refreshToken: auth.refreshToken,
-                label: resolvedLabel
-            ))
+            try accountSession.install(auth.sessionTokens(label: label ?? "Signed in"))
             setLocalDataOwner(auth.accountId)
-            accountLabel = resolvedLabel
-            accountId = auth.accountId
-            signedIn = true
-            awaitingCodeForEmail = nil
-            makeSyncEngine(accountId: auth.accountId)
-            syncEngine?.syncNow()
-            await fetchEntitlement()
+            startAccountSync(accountId: auth.accountId)
+            let installed = accountSessionIdentity
+            await fetchEntitlement(in: installed)
+            guard accountSessionIdentity == installed else { return }
             refreshGroupsAndNudges()
         } catch {
+            guard accountSessionIdentity == identity else { return }
             accountAlert = AccountAlert(title: "Couldn't sign in", message: accountErrorText(error))
         }
     }
@@ -380,78 +383,59 @@ final class AppModel {
     /// Signs out locally: clears the Keychain session and account state, tears
     /// down the sync engine. ALL local data (challenge, events, photos) stays.
     func signOut() {
-        // Kill the engine FIRST so a lingering in-flight round-trip can never
-        // start new work under a subsequently signed-in account's token.
-        syncEngine?.invalidate()
-        keychain.clear()
-        syncEngine = nil
-        signedIn = false
-        accountLabel = nil
-        accountId = nil
-        entitlement = nil
-        // Groups need an account: drop all group state so a signed-out screen
-        // (or the next account) never renders a stale group or nudge.
-        myGroups = []
-        groupDetails = [:]
-        receivedNudges = []
-        groupError = nil
+        accountSession.clear()
+        clearAccountPresentation()
         // The local-data owner is intentionally retained (sign-out keeps this
         // phone's data, which stays bound to its account).
         UserDefaults.standard.removeObject(forKey: Self.accountLabelKey) // purge any legacy PII
     }
 
+    private func clearAccountPresentation() {
+        syncEngine?.invalidate()
+        syncEngine = nil
+        entitlement = nil
+        accountAlert = nil
+        awaitingCodeForEmail = nil
+        pendingAppleRawNonce = nil
+        boardConflictNotice = false
+        myGroups = []
+        groupDetails = [:]
+        receivedNudges = []
+        groupError = nil
+    }
+
     /// Deletes the account server-side (App Store requirement) then signs out
     /// locally. Confirm at the call site. Local data is untouched.
     func deleteAccount() {
-        guard let session = keychain.load() else {
+        guard signedIn else {
             finishAccountDeletion()
             return
         }
+        let identity = accountSessionIdentity
         Task {
             do {
-                try await api.deleteAccount(accessToken: session.accessToken)
+                try await accountSession.request(in: identity) {
+                    try await self.api.deleteAccount(accessToken: $0)
+                }
+                guard accountSessionIdentity == identity else { return }
                 finishAccountDeletion()
-            } catch DromeAPIError.unauthorized {
-                // Access and refresh share one 30-day expiry, so a 401 here
-                // means the session is at/near expiry. Refresh once and retry
-                // (mirroring the sync path) rather than stranding the user on a
-                // dead session with no way to delete or re-authenticate.
-                await deleteAccountAfterRefresh(session)
+            } catch AccountSession.RequestError.rejected(let rejection, _) {
+                guard accountSession.isCurrent(rejection) else { return }
+                // Reconcile to signed-out while retaining the owner. The
+                // account still exists and the user can sign in to delete it.
+                signOut()
+                accountAlert = AccountAlert(
+                    title: "Signed out",
+                    message: "Your session expired, so the account wasn't deleted. "
+                        + "You've been signed out — sign in again to delete it."
+                )
             } catch {
+                guard accountSessionIdentity == identity else { return }
                 accountAlert = AccountAlert(
                     title: "Couldn't delete account",
                     message: accountErrorText(error)
                 )
             }
-        }
-    }
-
-    private func deleteAccountAfterRefresh(_ session: SessionTokens) async {
-        do {
-            let refreshed = try await api.refresh(refreshToken: session.refreshToken)
-            try? keychain.save(SessionTokens(
-                accountId: refreshed.accountId,
-                accessToken: refreshed.accessToken,
-                refreshToken: refreshed.refreshToken,
-                label: session.label
-            ))
-            try await api.deleteAccount(accessToken: refreshed.accessToken)
-            finishAccountDeletion()
-        } catch DromeAPIError.unauthorized {
-            // Refresh also rejected: the session is truly dead and the account
-            // was NOT deleted. Reconcile to signed-out (keeping the owner, since
-            // the account still exists) so the user can sign in again to delete.
-            signOut()
-            accountAlert = AccountAlert(
-                title: "Signed out",
-                message: "Your session expired, so the account wasn't deleted. "
-                    + "You've been signed out — sign in again to delete it."
-            )
-        } catch {
-            accountAlert = AccountAlert(
-                title: "Couldn't delete account",
-                message: accountErrorText(error)
-            )
         }
     }
 
@@ -467,9 +451,9 @@ final class AppModel {
     // MARK: SyncEngine callbacks
 
     /// The engine forced a sign-out (refresh rejected). Local data untouched.
-    func handleForcedSignOut(reason: String?) {
+    func handleForcedSignOut(reason: String) {
         signOut()
-        if let reason { lastErrorMessage = reason }
+        lastErrorMessage = reason
     }
 
     /// A pull changed local state — re-project the UI and catch the widget up.
@@ -499,26 +483,37 @@ final class AppModel {
     /// between launches. No-op when signed out.
     func refreshEntitlementSnapshot() {
         guard signedIn else { return }
-        Task { await fetchEntitlement() }
+        let identity = accountSessionIdentity
+        Task { await fetchEntitlement(in: identity) }
     }
 
-    private func makeSyncEngine(accountId: Int64) {
+    private func startAccountSync(accountId: Int64) {
+        clearAccountPresentation()
         syncEngine = SyncEngine(
             client: client,
             api: api,
-            keychain: keychain,
+            session: accountSession,
             context: String(accountId),
             appModel: self
         )
+        syncEngine?.syncNow()
     }
 
-    private func fetchEntitlement() async {
-        guard let session = keychain.load() else { return }
-        // Non-fatal: a failed read just leaves the snapshot nil (beta grants all).
-        entitlement = try? await api.entitlement(accessToken: session.accessToken)
+    private func fetchEntitlement(in identity: AccountSession.Identity) async {
+        let snapshot = try? await accountSession.request(in: identity) {
+            try await self.api.entitlement(accessToken: $0)
+        }
+        guard accountSessionIdentity == identity else { return }
+        entitlement = snapshot
     }
 
     private func accountErrorText(_ error: Error) -> String {
+        if case AccountSession.RequestError.rejected(_, let underlying) = error {
+            return accountErrorText(underlying)
+        }
+        if error is AccountSession.RequestError {
+            return "Something went wrong. Please try again."
+        }
         guard let apiError = error as? DromeAPIError else { return "\(error)" }
         switch apiError {
         case .offline:
@@ -545,33 +540,25 @@ final class AppModel {
     /// Creates a group and refreshes the list. Returns the new group's ref
     /// (id/name/invite code) on success, or nil after setting `groupError`.
     func createGroup(name: String, displayName: String) async -> GroupRef? {
-        guard signedIn else { return nil }
-        do {
-            let ref = try await withAccessToken {
-                try await self.api.createGroup(name: name, displayName: displayName, accessToken: $0)
-            }
-            await refreshGroups()
-            return ref
-        } catch {
-            groupError = accountErrorText(error)
-            return nil
+        await addGroup {
+            try await self.api.createGroup(name: name, displayName: displayName, accessToken: $0)
         }
     }
 
     /// Joins a group by invite code and refreshes the list. Returns the group
     /// ref on success; an unknown code surfaces as a 404 → `groupError`.
     func joinGroup(code: String, displayName: String) async -> GroupRef? {
-        guard signedIn else { return nil }
-        do {
-            let ref = try await withAccessToken {
-                try await self.api.joinGroup(code: code, displayName: displayName, accessToken: $0)
-            }
-            await refreshGroups()
-            return ref
-        } catch {
-            groupError = accountErrorText(error)
-            return nil
+        await addGroup {
+            try await self.api.joinGroup(code: code, displayName: displayName, accessToken: $0)
         }
+    }
+
+    private func addGroup(_ operation: @MainActor (String) async throws -> GroupRef) async -> GroupRef? {
+        guard signedIn else { return nil }
+        let identity = accountSessionIdentity
+        guard let ref = await groupAction(in: identity, operation) else { return nil }
+        await refreshGroups(in: identity)
+        return accountSessionIdentity == identity && !Task.isCancelled ? ref : nil
     }
 
     /// Refreshes `myGroups` (`GET /v1/groups`). Silent on failure — this runs
@@ -579,7 +566,14 @@ final class AppModel {
     /// offline read must not pop an alert; it just keeps the prior list.
     func refreshGroups() async {
         guard signedIn else { return }
-        if let groups = try? await withAccessToken({ try await self.api.myGroups(accessToken: $0) }) {
+        await refreshGroups(in: accountSessionIdentity)
+    }
+
+    private func refreshGroups(in identity: AccountSession.Identity) async {
+        let result = try? await accountSession.request(in: identity) {
+            try await self.api.myGroups(accessToken: $0)
+        }
+        if let groups = result, accountSessionIdentity == identity, !Task.isCancelled {
             myGroups = groups
         }
     }
@@ -590,13 +584,13 @@ final class AppModel {
     @discardableResult
     func loadGroupDetail(id: String) async -> Bool {
         guard signedIn else { return false }
-        do {
-            let detail = try await withAccessToken { try await self.api.group(id: id, accessToken: $0) }
-            groupDetails[id] = detail
-            return true
-        } catch {
-            return false
+        let identity = accountSessionIdentity
+        let result = try? await accountSession.request(in: identity) {
+            try await self.api.group(id: id, accessToken: $0)
         }
+        guard let detail = result, accountSessionIdentity == identity, !Task.isCancelled else { return false }
+        groupDetails[id] = detail
+        return true
     }
 
     /// Leaves a group, drops its cached detail, and refreshes the list. Returns
@@ -604,15 +598,14 @@ final class AppModel {
     @discardableResult
     func leaveGroup(id: String) async -> Bool {
         guard signedIn else { return false }
-        do {
-            try await withAccessToken { try await self.api.leaveGroup(id: id, accessToken: $0) }
-            groupDetails[id] = nil
-            await refreshGroups()
-            return true
-        } catch {
-            groupError = accountErrorText(error)
-            return false
+        let identity = accountSessionIdentity
+        let result: Void? = await groupAction(in: identity) {
+            try await self.api.leaveGroup(id: id, accessToken: $0)
         }
+        guard result != nil, accountSessionIdentity == identity, !Task.isCancelled else { return false }
+        groupDetails[id] = nil
+        await refreshGroups(in: identity)
+        return accountSessionIdentity == identity && !Task.isCancelled
     }
 
     /// Sends a nudge to another member, addressed by their opaque per-group
@@ -621,25 +614,21 @@ final class AppModel {
     @discardableResult
     func nudge(groupId: String, toMemberHandle: String) async -> Bool {
         guard signedIn else { return false }
-        do {
-            try await withAccessToken {
-                try await self.api.nudge(groupId: groupId, toMemberHandle: toMemberHandle, accessToken: $0)
-            }
-            return true
-        } catch {
-            groupError = accountErrorText(error)
-            return false
+        let identity = accountSessionIdentity
+        let result: Void? = await groupAction(in: identity) {
+            try await self.api.nudge(groupId: groupId, toMemberHandle: toMemberHandle, accessToken: $0)
         }
+        return result != nil && accountSessionIdentity == identity && !Task.isCancelled
     }
 
     /// Pulls pending nudges (`GET /v1/nudges`), appending them to the banner
     /// queue. Deliver-once server-side, so repeated polls return empty. Silent
     /// on failure — a missed poll simply retries on the next foreground/sync.
-    func fetchNudges() async {
-        guard signedIn else { return }
-        guard let pending = try? await withAccessToken({ try await self.api.pendingNudges(accessToken: $0) }) else {
-            return
+    private func fetchNudges(in identity: AccountSession.Identity) async {
+        let result = try? await accountSession.request(in: identity) {
+            try await self.api.pendingNudges(accessToken: $0)
         }
+        guard let pending = result, accountSessionIdentity == identity, !Task.isCancelled else { return }
         for n in pending {
             receivedNudges.append(ReceivedNudge(fromDisplayName: n.fromDisplayName, groupName: n.groupName))
         }
@@ -655,52 +644,23 @@ final class AppModel {
     /// No-op when signed out — the app never makes group calls without a session.
     func refreshGroupsAndNudges() {
         guard signedIn else { return }
+        let identity = accountSessionIdentity
         Task {
-            await refreshGroups()
-            await fetchNudges()
+            await refreshGroups(in: identity)
+            await fetchNudges(in: identity)
         }
     }
 
-    /// Runs an authed API call, refreshing the session once on a 401 (mirrors
-    /// the SyncEngine's recovery). A rejected refresh propagates as
-    /// `.unauthorized` for the caller to map to a message; unlike the sync
-    /// path, a group action never force-signs-out — sync owns that escalation.
-    ///
-    /// Compare-and-refresh: a concurrent SyncEngine round-trip may have ALREADY
-    /// rotated both tokens (writing fresh ones to the Keychain) by the time this
-    /// call sees a 401 on its now-stale cached access token. So on a 401 we
-    /// re-read the Keychain first: if a newer access token is already there, we
-    /// retry with THAT before spending our (possibly stale) refresh token —
-    /// otherwise a rotation by sync would strand an in-flight group action with
-    /// a spurious "Something went wrong" even though valid tokens exist.
-    private func withAccessToken<T>(_ op: (String) async throws -> T) async throws -> T {
-        guard let session = keychain.load() else {
-            throw DromeAPIError.unauthorized(code: "no_session", message: "Signed out")
-        }
+    private func groupAction<Value>(
+        in identity: AccountSession.Identity,
+        _ operation: @MainActor (String) async throws -> Value
+    ) async -> Value? {
         do {
-            return try await op(session.accessToken)
-        } catch DromeAPIError.unauthorized {
-            // A concurrent caller (sync) may have already rotated tokens. Prefer
-            // the freshest Keychain access token before attempting a refresh.
-            if let fresh = keychain.load(), fresh.accessToken != session.accessToken {
-                do {
-                    return try await op(fresh.accessToken)
-                } catch DromeAPIError.unauthorized {
-                    // Even the freshest access token is rejected — fall through
-                    // to a refresh using the freshest refresh token below.
-                }
-            }
-            // Refresh with the freshest refresh token available (a rotation may
-            // have replaced the one we started with).
-            let base = keychain.load() ?? session
-            let refreshed = try await api.refresh(refreshToken: base.refreshToken)
-            try? keychain.save(SessionTokens(
-                accountId: refreshed.accountId,
-                accessToken: refreshed.accessToken,
-                refreshToken: refreshed.refreshToken,
-                label: base.label
-            ))
-            return try await op(refreshed.accessToken)
+            return try await accountSession.request(in: identity, operation)
+        } catch {
+            guard accountSessionIdentity == identity, !Task.isCancelled else { return nil }
+            groupError = accountErrorText(error)
+            return nil
         }
     }
 
@@ -1099,5 +1059,11 @@ final class AppModel {
               let shifted = Calendar.current.date(byAdding: .day, value: days, to: base)
         else { return nil }
         return dayFormatter.string(from: shifted)
+    }
+}
+
+private extension AuthResponse {
+    func sessionTokens(label: String? = nil) -> SessionTokens {
+        SessionTokens(accountId: accountId, accessToken: accessToken, refreshToken: refreshToken, label: label)
     }
 }

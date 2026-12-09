@@ -53,6 +53,7 @@ The iOS app and its Rust core are what she used through her challenge. The serve
 
 ```sh
 cargo test --workspace                # core rules engine + server
+bash tests/ios/account-session-test.sh # focused Swift session tests (Swift 5.10+, no simulator)
 core/build-ios-lib.sh                 # Rust → simulator static lib + UniFFI Swift bindings
 xcodebuild -project ios/Drome.xcodeproj -scheme Drome \
   -destination 'platform=iOS Simulator,name=<your simulator>' build

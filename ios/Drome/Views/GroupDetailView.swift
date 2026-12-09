@@ -53,6 +53,7 @@ struct GroupDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .refreshable { await load() }
+        .onChange(of: appModel.accountSessionIdentity) { _, _ in dismiss() }
         .groupErrorAlert()
         .confirmationDialog(
             "Leave \(detail?.name ?? "this group")?",
@@ -60,7 +61,13 @@ struct GroupDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Leave group", role: .destructive) {
-                Task { if await appModel.leaveGroup(id: groupId) { dismiss() } }
+                let identity = appModel.accountSessionIdentity
+                Task {
+                    guard appModel.accountSessionIdentity == identity else { return }
+                    if await appModel.leaveGroup(id: groupId), appModel.accountSessionIdentity == identity {
+                        dismiss()
+                    }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -69,7 +76,10 @@ struct GroupDetailView: View {
     }
 
     private func load() async {
-        loadFailed = !(await appModel.loadGroupDetail(id: groupId))
+        let identity = appModel.accountSessionIdentity
+        let loaded = await appModel.loadGroupDetail(id: groupId)
+        guard appModel.accountSessionIdentity == identity, !Task.isCancelled else { return }
+        loadFailed = !loaded
     }
 
     // MARK: - Members
@@ -184,8 +194,11 @@ struct GroupDetailView: View {
     private func nudgeButton(_ member: GroupMember) -> some View {
         let didNudge = nudged.contains(member.handle)
         return Button {
+            let identity = appModel.accountSessionIdentity
             Task {
-                if await appModel.nudge(groupId: groupId, toMemberHandle: member.handle) {
+                guard appModel.accountSessionIdentity == identity else { return }
+                if await appModel.nudge(groupId: groupId, toMemberHandle: member.handle),
+                   appModel.accountSessionIdentity == identity {
                     nudged.insert(member.handle)
                 }
             }

@@ -5,29 +5,17 @@
 //  The ONLY place bearer/refresh tokens live at rest (docs/PHASE2.md "Auth").
 //  Stored as one `kSecClassGenericPassword` item, this-device-only (never
 //  synced to iCloud, never in a backup restored to another device). Tokens are
-//  NEVER written to UserDefaults or logged — the app-facing display label is a
-//  separate, non-sensitive value AppModel keeps elsewhere.
+//  NEVER written to UserDefaults or logged. The display label, which can be an
+//  email address, is stored in the same item.
 //
 
 import Foundation
 import Security
 
-/// The credentials one signed-in session needs. `accountId` doubles as the
-/// sync watermark context, so pull/push cursors are scoped per account. The
-/// optional display `label` (which may be a real email Apple offered once) is
-/// kept HERE, in the this-device Keychain item, never in UserDefaults — it is
-/// PII and must not sit in cleartext defaults or unencrypted backups.
-struct SessionTokens: Equatable, Sendable {
-    var accountId: Int64
-    var accessToken: String
-    var refreshToken: String
-    var label: String?
-}
-
 /// Loads/saves/clears the session in the Keychain. All operations are
 /// synchronous and cheap; failures are non-fatal (a missing item just reads as
 /// "signed out").
-final class KeychainSessionStore {
+final class KeychainSessionStore: SessionStore {
 
     /// Distinct service so the item can't collide with anything else the app
     /// might store; a single fixed account key means one session at a time.
@@ -42,12 +30,16 @@ final class KeychainSessionStore {
     /// unlock (so a background sync can read it) but NEVER off-device.
     func save(_ tokens: SessionTokens) throws {
         let data = try JSONEncoder().encode(StoredSession(tokens))
-        // Delete-then-add keeps the accessibility attribute authoritative.
-        SecItemDelete(baseQuery as CFDictionary)
-        var attributes = baseQuery
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+        let values: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        // Preserve the prior item if a replacement fails to save.
+        var status = SecItemUpdate(baseQuery as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            let attributes = baseQuery.merging(values) { _, value in value }
+            status = SecItemAdd(attributes as CFDictionary, nil)
+        }
         guard status == errSecSuccess else {
             throw KeychainError.unexpectedStatus(status)
         }
