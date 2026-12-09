@@ -53,6 +53,7 @@ struct GroupDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .refreshable { await load() }
+        .onChange(of: appModel.accountSessionIdentity) { _, _ in dismiss() }
         .groupErrorAlert()
         .confirmationDialog(
             "Leave \(detail?.name ?? "this group")?",
@@ -60,7 +61,11 @@ struct GroupDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Leave group", role: .destructive) {
-                Task { if await appModel.leaveGroup(id: groupId) { dismiss() } }
+                appModel.performGroupIntent {
+                    await appModel.leaveGroup(id: groupId)
+                } onCompletion: { left in
+                    if left { dismiss() }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -69,7 +74,10 @@ struct GroupDetailView: View {
     }
 
     private func load() async {
-        loadFailed = !(await appModel.loadGroupDetail(id: groupId))
+        let identity = appModel.accountSessionIdentity
+        let loaded = await appModel.loadGroupDetail(id: groupId)
+        guard appModel.accountSessionIdentity == identity, !Task.isCancelled else { return }
+        loadFailed = !loaded
     }
 
     // MARK: - Members
@@ -184,10 +192,10 @@ struct GroupDetailView: View {
     private func nudgeButton(_ member: GroupMember) -> some View {
         let didNudge = nudged.contains(member.handle)
         return Button {
-            Task {
-                if await appModel.nudge(groupId: groupId, toMemberHandle: member.handle) {
-                    nudged.insert(member.handle)
-                }
+            appModel.performGroupIntent {
+                await appModel.nudge(groupId: groupId, toMemberHandle: member.handle)
+            } onCompletion: { sent in
+                if sent { nudged.insert(member.handle) }
             }
         } label: {
             Label(didNudge ? "Nudged" : "Nudge", systemImage: didNudge ? "checkmark" : "hand.wave")

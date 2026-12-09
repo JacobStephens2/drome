@@ -4,7 +4,7 @@
 //
 //  Drives the HTTP exchange between the shared store's prepare and apply calls
 //  (docs/PHASE2.md). A reset during the request invalidates the response and
-//  schedules a fresh round-trip. On 401, refresh the session and retry once.
+//  schedules a fresh round-trip. AccountSession handles token recovery.
 //
 //  Scheduling is opportunistic: a debounced trigger after logs and on
 //  foreground, serialized so two round-trips can never overlap, and never
@@ -12,6 +12,7 @@
 //
 
 import Foundation
+import Observation
 
 /// What the account/sync surface shows (docs/PHASE2.md: quiet, honest).
 enum SyncStatus: Equatable, Sendable {
@@ -36,7 +37,8 @@ final class SyncEngine {
 
     private let client: DromeCoreClient
     private let api: DromeAPI
-    private let keychain: KeychainSessionStore
+    private let session: AccountSession
+    private let sessionIdentity: AccountSession.Identity
     /// The sync watermark context — the account id string. Push/pull cursors
     /// are keyed by it, so switching accounts never crosses cursors.
     private let context: String
@@ -51,27 +53,23 @@ final class SyncEngine {
     /// starts no new work, so a lingering in-flight round-trip can never push
     /// this account's watermark under a newly signed-in account's token.
     private var dead = false
-    /// Rotated tokens kept in memory when a post-refresh Keychain write failed.
-    /// The server already invalidated the OLD refresh token, so the Keychain
-    /// holds dead credentials; preferring these valid tokens avoids escalating
-    /// a healthy account to a forced sign-out on the next cycle.
-    private var sessionOverride: SessionTokens?
 
     /// Cap on events pushed per round-trip; steady state is far under this.
     private let pushBatchLimit: UInt32 = 500
     private let debounceNanos: UInt64 = 400_000_000 // 0.4s
 
-    init(
+    init?(
         client: DromeCoreClient,
         api: DromeAPI,
-        keychain: KeychainSessionStore,
-        context: String,
+        session: AccountSession,
         appModel: AppModel
     ) {
+        guard let account = session.account else { return nil }
         self.client = client
         self.api = api
-        self.keychain = keychain
-        self.context = context
+        self.session = session
+        self.sessionIdentity = session.identity
+        self.context = String(account.id)
         self.appModel = appModel
     }
 
@@ -99,8 +97,7 @@ final class SyncEngine {
 
     /// Tears the engine down: cancels the debounce and marks it dead so no new
     /// round-trip (nor a queued re-run) can start. Call from AppModel BEFORE
-    /// dropping the reference on sign-out / delete, so an in-flight round-trip
-    /// can finish for its own account but never spawn work under the next one.
+    /// dropping the reference, so an in-flight exchange cannot touch the store.
     func invalidate() {
         dead = true
         queued = false
@@ -131,68 +128,38 @@ final class SyncEngine {
 
     // MARK: - One serialized sync
 
-    private func performSyncLocked() async {
-        if dead { return }
-        guard let session = sessionOverride ?? keychain.load() else {
-            // Signed out from under us; nothing to sync.
-            appModel?.handleForcedSignOut(reason: nil)
-            return
-        }
-        // Token and watermark context MUST agree. This engine's push/pull
-        // cursors are keyed by `context` (an account id); syncing them under a
-        // different account's bearer token would cross accounts. If the loaded
-        // session is for another account, this engine is stale (a live engine
-        // for the right account exists) — do nothing.
-        guard String(session.accountId) == context else { return }
-        status = .syncing
-        do {
-            let outcome = try await roundTrip(accessToken: session.accessToken)
-            settle(outcome)
-        } catch DromeAPIError.unauthorized {
-            await refreshThenRetry(session)
-        } catch let error as DromeAPIError {
-            if case .notEntitled = error { appModel?.markEntitlementLapsed() }
-            status = .error(error.userMessage)
-        } catch {
-            // Core-side failures (validation, storage) land here too.
-            status = .error("Sync failed. It'll try again.")
-        }
+    private var isCurrent: Bool {
+        !dead && session.identity == sessionIdentity && appModel?.syncEngine === self
     }
 
-    /// 401 recovery: rotate the session once, then retry the round-trip once.
-    /// A second 401 (or a rejected refresh) means the session is truly dead —
-    /// sign out locally, keeping all local data, and surface it.
-    private func refreshThenRetry(_ session: SessionTokens) async {
+    private func performSyncLocked() async {
+        guard isCurrent else { return }
+        status = .syncing
         do {
-            let refreshed = try await api.refresh(refreshToken: session.refreshToken)
-            let rotated = SessionTokens(
-                accountId: refreshed.accountId,
-                accessToken: refreshed.accessToken,
-                refreshToken: refreshed.refreshToken,
-                label: session.label
-            )
-            do {
-                try keychain.save(rotated)
-                sessionOverride = nil
-            } catch {
-                // The refresh SUCCEEDED (so the server already invalidated the
-                // old refresh token), but persisting the rotated tokens failed.
-                // Keep the valid tokens in memory and prefer them next cycle;
-                // otherwise the next sync would 401 on the now-dead Keychain
-                // tokens and escalate a healthy account to a forced sign-out.
-                sessionOverride = rotated
+            let (prepared, response) = try await session.request(in: sessionIdentity) { token in
+                let prepared = try self.client.prepareSync(context: self.context, limit: self.pushBatchLimit)
+                let response = try await self.api.sync(prepared.request, accessToken: token)
+                return (prepared, response)
             }
-            let outcome = try await roundTrip(accessToken: rotated.accessToken)
-            settle(outcome)
-        } catch DromeAPIError.unauthorized {
+            guard isCurrent else { return }
+            settle(try apply(response, prepared: prepared))
+        } catch AccountSession.RequestError.rejected(let rejection, _) {
+            guard isCurrent else { return }
+            guard session.isCurrent(rejection) else {
+                status = .idle
+                return
+            }
             appModel?.handleForcedSignOut(
                 reason: "You've been signed out. Sign in again to resume syncing — "
                     + "your challenge and history on this phone are untouched."
             )
         } catch let error as DromeAPIError {
+            guard isCurrent else { return }
             if case .notEntitled = error { appModel?.markEntitlementLapsed() }
             status = .error(error.userMessage)
         } catch {
+            guard isCurrent else { return }
+            // Core-side failures (validation, storage) land here too.
             status = .error("Sync failed. It'll try again.")
         }
     }
@@ -205,9 +172,7 @@ final class SyncEngine {
         case staleReset
     }
 
-    private func roundTrip(accessToken: String) async throws -> RoundTripOutcome {
-        let prepared = try client.prepareSync(context: context, limit: pushBatchLimit)
-        let response = try await api.sync(prepared.request, accessToken: accessToken)
+    private func apply(_ response: SyncResponse, prepared: PreparedSync) throws -> RoundTripOutcome {
         let outcome = try client.applySyncResponse(
             localContext: prepared.localContext,
             response: SyncResponseChanges(

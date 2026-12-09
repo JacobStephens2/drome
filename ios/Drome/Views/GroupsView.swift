@@ -38,6 +38,10 @@ struct GroupsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $createPresented) { CreateGroupSheet() }
         .sheet(isPresented: $joinPresented) { JoinGroupSheet() }
+        .onChange(of: appModel.accountSessionIdentity) { _, _ in
+            createPresented = false
+            joinPresented = false
+        }
         .task {
             if appModel.signedIn { await appModel.refreshGroups() }
         }
@@ -237,11 +241,12 @@ private struct CreateGroupSheet: View {
 
     private func submit() {
         working = true
-        Task {
-            let ref = await appModel.createGroup(
+        appModel.performGroupIntent {
+            await appModel.createGroup(
                 name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                 displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+        } onCompletion: { ref in
             working = false
             if let ref { created = ref } // else groupError alert shows
         }
@@ -332,11 +337,12 @@ private struct JoinGroupSheet: View {
 
     private func submit() {
         working = true
-        Task {
-            let ref = await appModel.joinGroup(
+        appModel.performGroupIntent {
+            await appModel.joinGroup(
                 code: code.trimmingCharacters(in: .whitespacesAndNewlines),
                 displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+        } onCompletion: { ref in
             working = false
             if ref != nil { dismiss() } // else groupError alert shows
         }
