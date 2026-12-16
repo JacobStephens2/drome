@@ -64,10 +64,20 @@ projections never sync, they recompute.
 - **Config is NOT events** (challenge settings row, presets, extras): per-slot
   last-writer-wins keyed on `updated_at` (+device_id tiebreak), synced in the same
   round-trip as a `config` block. Goal changes remain events (as-of-day semantics).
-- **One active challenge per account** (server-enforced): the first synced active
-  challenge wins; a device pushing a *different* active challenge gets it stored
-  archived (`sync_conflict` label) and the sync response carries
-  `active_challenge_conflict { archived_challenge_id, winner_challenge_id }`. The
+- **Server transaction**. The sync round-trip starts an immediate SQLite
+  transaction under the database lock and reads the authenticated account's
+  active challenge before storing any pushed events. An account deleted since
+  authentication gets `401 bad_session`. The same transaction stores and
+  acknowledges the push, merges config, resolves the active challenge, and
+  builds the pull and cursor. The server returns the response after commit.
+  A failed exchange rolls back its writes so the device can retry.
+- **One active challenge per account** (server-enforced): the first exchange to
+  commit an active challenge wins, even when another request authenticated
+  before that commit. A later exchange pushing a different active challenge
+  acknowledges its events and stores the challenge as archived (`sync_conflict`
+  label). The response carries
+  `active_challenge_conflict { archived_challenge_id, winner_challenge_id }`
+  along with the winner's config and eligible history. The
   client passes the winner ID to `apply_sync_response`, which archives the local
   loser and adopts the winner **regardless of the config LWW stamp**. This lets a
   device whose own challenge was created later converge on the server's winner.

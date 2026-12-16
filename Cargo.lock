@@ -381,6 +381,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "drome-core",
+ "futures-util",
  "jsonwebtoken",
  "rand 0.8.6",
  "rusqlite",

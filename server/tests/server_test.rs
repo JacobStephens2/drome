@@ -5,21 +5,27 @@
 
 mod common;
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::Body;
 use axum::http::StatusCode;
 use common::{
-    json_request, json_request_xff, sign_token, sign_token_with_nonce, test_server,
-    test_server_email, test_server_opts, test_server_with_clock, valid_token, RecordingSender,
-    AUDIENCE, ISSUER,
+    json_request, json_request_with_body, json_request_xff, sign_token, sign_token_with_nonce,
+    test_server, test_server_email, test_server_opts, test_server_with_clock, valid_token,
+    RecordingSender, AUDIENCE, ISSUER,
 };
 use drome_core::{
-    BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, SyncOutcome,
+    BackfilledDay, DromeStore, LocalInstant, NewChallenge, PreparedSync, RulesetKind, SyncOutcome,
     SyncResponseChanges, WireEvent, JOB_EXTRA_ID,
 };
 use drome_server::Clock;
+use futures_util::stream;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::{sync::oneshot, time::timeout};
 
 const TZ: i32 = -18_000;
 const GALLON_ML: i64 = 3_785;
@@ -102,20 +108,30 @@ fn log_mixed_day(store: &DromeStore) {
         .expect("extra2");
 }
 
+fn sync_request_body(prepared: &PreparedSync) -> Value {
+    let config: Value = serde_json::from_str(&prepared.config_json).expect("config json");
+    json!({
+        "device_id": prepared.device_id,
+        "last_server_seq": prepared.last_server_seq,
+        "events": prepared.events,
+        "config": config,
+    })
+}
+
 /// One full sync round-trip for a client store against the server, returning
 /// the parsed response so tests can inspect wire fields and conflicts.
 async fn sync(app: &axum::Router, token: &str, store: &DromeStore) -> Value {
     let prepared = store
         .prepare_sync(CTX.into(), 10_000)
         .expect("prepare sync");
-    let config: Value = serde_json::from_str(&prepared.config_json).expect("config json");
-    let body = json!({
-        "device_id": prepared.device_id,
-        "last_server_seq": prepared.last_server_seq,
-        "events": prepared.events,
-        "config": config,
-    });
-    let (status, resp) = json_request(app, "POST", "/v1/sync", Some(token), body).await;
+    let (status, resp) = json_request(
+        app,
+        "POST",
+        "/v1/sync",
+        Some(token),
+        sync_request_body(&prepared),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "sync failed: {resp}");
 
     let changes = SyncResponseChanges {
@@ -132,6 +148,39 @@ async fn sync(app: &axum::Router, token: &str, store: &DromeStore) -> Value {
         .expect("apply sync response");
     assert_eq!(result.outcome, SyncOutcome::Applied);
     resp
+}
+
+async fn sync_with_paused_body(
+    app: &axum::Router,
+    token: &str,
+    body: Value,
+    while_paused: impl Future<Output = ()>,
+) -> (StatusCode, Value) {
+    let (body_requested, wait_for_body_request) = oneshot::channel();
+    let (resume_body, wait_for_resume) = oneshot::channel();
+    // The real router authenticates and checks entitlement before the JSON
+    // extractor polls the body. Hold that body until the other request finishes.
+    let body = Body::from_stream(stream::once(async move {
+        body_requested.send(()).expect("checkpoint receiver");
+        wait_for_resume.await.expect("resume sync");
+        Ok::<_, Infallible>(serde_json::to_vec(&body).expect("encode sync request"))
+    }));
+    let run_while_paused = async {
+        wait_for_body_request
+            .await
+            .expect("sync reached JSON extraction");
+        while_paused.await;
+        resume_body.send(()).expect("paused sync receiver");
+    };
+    let (response, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            json_request_with_body(app, "POST", "/v1/sync", Some(token), body),
+            run_while_paused
+        )
+    })
+    .await
+    .expect("sync checkpoint timed out");
+    response
 }
 
 async fn authenticate(app: &axum::Router, sub: &str) -> String {
@@ -793,6 +842,86 @@ async fn one_active_challenge_conflict_archives_the_loser() {
     let loser_active = loser.store.active_challenge().unwrap().unwrap();
     assert_eq!(loser_active.id, winner_id);
     assert!(loser_active.active);
+}
+
+fn prepare_first_sync_with_water(start_date: &str, now: LocalInstant, ml: i64) -> PreparedSync {
+    let client = new_client();
+    client
+        .store
+        .create_challenge(challenge_cfg(start_date, now))
+        .expect("create challenge");
+    client.store.log_water(ml, now, None).expect("log water");
+    client
+        .store
+        .prepare_sync(CTX.into(), 10)
+        .expect("prepare sync")
+}
+
+#[tokio::test]
+async fn overlapping_first_syncs_keep_the_first_committed_challenge() {
+    let srv = test_server(true);
+    let winner_token = authenticate(&srv.app, "sub-overlap").await;
+    let loser_token = authenticate(&srv.app, "sub-overlap").await;
+
+    let winner = prepare_first_sync_with_water("2026-06-21", at("2026-07-04", 10, 0), 2_000);
+    let winner_body = sync_request_body(&winner);
+    let loser = prepare_first_sync_with_water("2026-06-01", at("2026-07-04", 12, 0), 999);
+    let loser_body = sync_request_body(&loser);
+
+    let (status, response) = sync_with_paused_body(&srv.app, &loser_token, loser_body, async {
+        let (status, response) = json_request(
+            &srv.app,
+            "POST",
+            "/v1/sync",
+            Some(&winner_token),
+            winner_body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "first sync failed: {response}");
+        assert!(response["active_challenge_conflict"].is_null());
+    })
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "later sync failed: {response}");
+    assert_eq!(response["acked_uuids"], json!([loser.events[0].uuid]));
+    assert_eq!(
+        response["active_challenge_conflict"],
+        json!({
+            "archived_challenge_id": loser.events[0].challenge_id,
+            "winner_challenge_id": winner.events[0].challenge_id,
+        }),
+        "the later exchange must report the first committed challenge as winner"
+    );
+    assert_eq!(response["config"], winner_body["config"]);
+    assert_eq!(response["events"], winner_body["events"]);
+    assert_eq!(response["new_last_server_seq"], 2);
+
+    let fresh = new_client();
+    let fresh_response = sync(&srv.app, &winner_token, &fresh.store).await;
+    assert_eq!(fresh_response["config"], winner_body["config"]);
+    assert_eq!(fresh_response["events"], winner_body["events"]);
+}
+
+#[tokio::test]
+async fn sync_rejects_account_deleted_after_authentication() {
+    let srv = test_server(true);
+    let token = authenticate(&srv.app, "sub-delete-during-sync").await;
+    let prepared = prepare_first_sync_with_water("2026-06-21", at("2026-07-04", 10, 0), 2_000);
+    let body = sync_request_body(&prepared);
+
+    let (status, response) = sync_with_paused_body(&srv.app, &token, body, async {
+        let (status, response) =
+            json_request(&srv.app, "DELETE", "/v1/account", Some(&token), Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "delete failed: {response}");
+    })
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "deleted account: {response}"
+    );
+    assert_eq!(response["error"], "bad_session");
 }
 
 #[tokio::test]
@@ -2016,8 +2145,8 @@ async fn delete_account_succeeds_for_group_creator() {
 }
 
 /// Regression: a malformed challenge config (e.g. an unparseable start_date)
-/// must be REJECTED on sync ingest with a 400, mirroring event validation —
-/// otherwise it is stored verbatim and later faults the group projection.
+/// must be rejected on ingest with a 400 and roll back the push so the device
+/// can retry the same events.
 #[tokio::test]
 async fn sync_rejects_malformed_challenge_config() {
     let srv = test_server(true);
@@ -2027,23 +2156,38 @@ async fn sync_rejects_malformed_challenge_config() {
     c.store
         .create_challenge(challenge_cfg("2026-06-21", at("2026-07-04", 9, 0)))
         .expect("create");
-    let prepared = c.store.prepare_sync(CTX.into(), 0).unwrap();
-    let mut config: Value = serde_json::from_str(&prepared.config_json).expect("cfg json");
-    config["challenge"]["challenge"]["start_date"] = json!("NOT-A-REAL-DATE");
+    sync(&srv.app, &token, &c.store).await;
+    let pushed = c
+        .store
+        .log_water(500, at("2026-07-04", 10, 0), None)
+        .unwrap();
+    let valid_body = sync_request_body(&c.store.prepare_sync(CTX.into(), 10).unwrap());
+    let mut invalid_body = valid_body.clone();
+    invalid_body["config"]["challenge"]["challenge"]["start_date"] = json!("NOT-A-REAL-DATE");
 
-    let (status, _b) = json_request(
-        &srv.app,
-        "POST",
-        "/v1/sync",
-        Some(&token),
-        json!({ "device_id": "dev-1", "last_server_seq": 0, "events": [], "config": config }),
-    )
-    .await;
+    let (status, _b) = json_request(&srv.app, "POST", "/v1/sync", Some(&token), invalid_body).await;
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
         "a malformed challenge config must be rejected on ingest"
     );
+
+    let observer = new_client();
+    let after_failure = sync(&srv.app, &token, &observer.store).await;
+    assert_eq!(after_failure["events"], json!([]));
+    assert_eq!(after_failure["new_last_server_seq"], 0);
+
+    let (status, retry) =
+        json_request(&srv.app, "POST", "/v1/sync", Some(&token), valid_body).await;
+    assert_eq!(status, StatusCode::OK, "valid retry failed: {retry}");
+    assert_eq!(retry["acked_uuids"], json!([pushed.event_uuid]));
+    assert_eq!(retry["new_last_server_seq"], 1);
+
+    let after_retry = sync(&srv.app, &token, &observer.store).await;
+    let pulled: Vec<WireEvent> = serde_json::from_value(after_retry["events"].clone()).unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(pulled[0].uuid, pushed.event_uuid);
+    assert_eq!(after_retry["new_last_server_seq"], 1);
 }
 
 /// Regression: even if a bad challenge config is somehow already stored for ONE

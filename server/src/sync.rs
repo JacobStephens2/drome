@@ -1,9 +1,9 @@
 //! `POST /v1/sync` — push + pull in one round-trip (docs/PHASE2.md "Server").
 //!
 //! Push: dedup by uuid, assign a per-account monotone `server_seq`, ack.
-//! Pull: events after the client's `last_server_seq` from ANY other device.
+//! Pull: active challenge events after the client's `last_server_seq` from other devices.
 //! Config: per-slot last-writer-wins merge, plus the one-active-challenge
-//! rule (first synced active challenge wins; a different incoming active
+//! rule (first committed active challenge wins; a different incoming active
 //! challenge is stored archived + sync_conflict and the response says so).
 
 use axum::extract::State;
@@ -12,7 +12,7 @@ use drome_core::sync::{lww_wins, validate_challenge_slot, validate_wire_event};
 use drome_core::{
     events, ConfigBlock, ConfigChallengeSlot, ConfigExtrasSlot, ConfigPresetsSlot, WireEvent,
 };
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::Account;
@@ -74,6 +74,29 @@ pub async fn sync_handler(
     Extension(account): Extension<Account>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
+    let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+    exchange(&mut conn, account.id, req).map(Json)
+}
+
+/// Executes one sync round-trip for an authenticated account.
+pub fn exchange(
+    conn: &mut Connection,
+    account_id: i64,
+    req: SyncRequest,
+) -> Result<SyncResponse, ApiError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(ApiError::internal)?;
+    let initial_active_id: Option<String> = tx
+        .query_row(
+            "SELECT active_challenge_id FROM account WHERE id = ?1",
+            [account_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::unauthorized("bad_session", "account not found"))?;
+
     if req.device_id.trim().is_empty() || req.device_id.len() > MAX_WIRE_ID_LEN {
         return Err(ApiError::bad_request(
             "device_id must be a non-empty identifier",
@@ -83,9 +106,6 @@ pub async fn sync_handler(
         return Err(ApiError::bad_request("last_server_seq must be >= 0"));
     }
 
-    let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
-    let tx = conn.transaction().map_err(ApiError::internal)?;
-
     // --- 1. Push: dedup by uuid, assign server_seq -------------------------
     let mut acked = Vec::with_capacity(req.events.len());
     for e in &req.events {
@@ -93,12 +113,12 @@ pub async fn sync_handler(
         let exists: bool = tx
             .query_row(
                 "SELECT COUNT(*) > 0 FROM event WHERE account_id = ?1 AND uuid = ?2",
-                params![account.id, e.uuid],
+                params![account_id, e.uuid],
                 |r| r.get(0),
             )
             .map_err(ApiError::internal)?;
         if !exists {
-            let seq = next_server_seq(&tx, account.id)?;
+            let seq = next_server_seq(&tx, account_id)?;
             // Defense in depth: the client strips photo refs before push, but
             // the server strips again so a non-compliant client can never
             // land a ref (docs/PHASE2.md: photos never sync in Phase 2).
@@ -109,7 +129,7 @@ pub async fn sync_handler(
                                     payload, schema_version)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
-                    account.id,
+                    account_id,
                     e.uuid,
                     seq,
                     req.device_id,
@@ -128,12 +148,12 @@ pub async fn sync_handler(
     }
 
     // --- 2. Config LWW merge + one-active-challenge rule -------------------
-    let mut active_id = account.active_challenge_id.clone();
-    let conflict = merge_config(&tx, account.id, &mut active_id, &req.config, &req.device_id)?;
-    if active_id != account.active_challenge_id {
+    let mut active_id = initial_active_id.clone();
+    let conflict = merge_config(&tx, account_id, &mut active_id, &req.config)?;
+    if active_id != initial_active_id {
         tx.execute(
             "UPDATE account SET active_challenge_id = ?1 WHERE id = ?2",
-            params![active_id, account.id],
+            params![active_id, account_id],
         )
         .map_err(ApiError::internal)?;
     }
@@ -147,7 +167,7 @@ pub async fn sync_handler(
     // history to exactly the one active challenge.
     let pulled = pull_events(
         &tx,
-        account.id,
+        account_id,
         req.last_server_seq,
         &req.device_id,
         active_id.as_deref(),
@@ -156,7 +176,7 @@ pub async fn sync_handler(
     let max_seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(server_seq), 0) FROM event WHERE account_id = ?1",
-            params![account.id],
+            params![account_id],
             |r| r.get(0),
         )
         .map_err(ApiError::internal)?;
@@ -175,18 +195,17 @@ pub async fn sync_handler(
     };
 
     // --- 4. Return the merged winning config ------------------------------
-    let config = load_config_block(&tx, account.id, active_id.as_deref())?;
-
-    tx.commit().map_err(ApiError::internal)?;
-
-    Ok(Json(SyncResponse {
+    let config = load_config_block(&tx, account_id, active_id.as_deref())?;
+    let response = SyncResponse {
         acked_uuids: acked,
         events,
         new_last_server_seq,
         more,
         config,
         active_challenge_conflict: conflict,
-    }))
+    };
+    tx.commit().map_err(ApiError::internal)?;
+    Ok(response)
 }
 
 fn next_server_seq(tx: &Transaction, account_id: i64) -> Result<i64, ApiError> {
@@ -275,7 +294,6 @@ fn merge_config(
     account_id: i64,
     active_id: &mut Option<String>,
     config: &ConfigBlock,
-    _device_id: &str,
 ) -> Result<Option<ActiveChallengeConflict>, ApiError> {
     let mut conflict = None;
 
