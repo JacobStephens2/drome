@@ -289,6 +289,18 @@ pub async fn json_request(
     token: Option<&str>,
     body: Value,
 ) -> (StatusCode, Value) {
+    let body = Body::from(serde_json::to_vec(&body).expect("body json"));
+    json_request_with_body(app, method, uri, token, body).await
+}
+
+/// Sends a JSON body whose bytes can be supplied asynchronously by the test.
+pub async fn json_request_with_body(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Body,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
@@ -296,9 +308,7 @@ pub async fn json_request(
     if let Some(t) = token {
         builder = builder.header("authorization", format!("Bearer {t}"));
     }
-    let request = builder
-        .body(Body::from(serde_json::to_vec(&body).expect("body json")))
-        .expect("build request");
+    let request = builder.body(body).expect("build request");
     let response = app
         .clone()
         .oneshot(request)

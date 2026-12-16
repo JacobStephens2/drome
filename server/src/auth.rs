@@ -37,7 +37,6 @@ pub struct Account {
     pub id: i64,
     pub apple_sub: String,
     pub email: Option<String>,
-    pub active_challenge_id: Option<String>,
 }
 
 /// The session row that authenticated this request. Link-code issuance judges
@@ -813,14 +812,13 @@ fn bearer_token(req: &Request) -> Result<String, ApiError> {
 
 pub fn load_account(conn: &rusqlite::Connection, account_id: i64) -> Result<Account, ApiError> {
     conn.query_row(
-        "SELECT id, apple_sub, email, active_challenge_id FROM account WHERE id = ?1",
+        "SELECT id, apple_sub, email FROM account WHERE id = ?1",
         params![account_id],
         |r| {
             Ok(Account {
                 id: r.get(0)?,
                 apple_sub: r.get(1)?,
                 email: r.get(2)?,
-                active_challenge_id: r.get(3)?,
             })
         },
     )

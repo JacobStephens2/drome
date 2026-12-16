@@ -37,6 +37,7 @@ rand = "0.8"
 ureq = { version = "2", features = ["json"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
 tempfile = "3"
 # Signs test Apple identity tokens with a throwaway RSA key.
 jsonwebtoken = "9"
