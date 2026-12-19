@@ -1,13 +1,17 @@
 package day.drome.app.account
 
+import day.drome.core.CoreSyncPreparation
 import day.drome.core.DromeCoreClient
 import day.drome.core.MockDromeCore
+import day.drome.core.SyncEngine
+import day.drome.core.SyncTransport
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -62,6 +66,52 @@ class AccountRepositoryTest {
         assertTrue(failure is AccountRepository.LocalChallengeAccountMismatch)
         assertNull(account.current())
         assertEquals(1L, owner.read())
+    }
+
+    @Test fun signOutThenAnotherEmailVerificationDoesNotStartASyncRoundTrip() = runTest {
+        val owner = MemoryOwnerStore()
+        val core = coreThatRefusesToPrepareSync()
+        val account = repo(MemoryStore(), owner, core)
+        enqueueSession(1L)
+
+        assertEquals(1L, account.verify("owner@example.test", "123456").accountId)
+        account.signOut()
+        enqueueSession(2L)
+        val failure = runCatching { account.verify("other@example.test", "654321") }.exceptionOrNull()
+
+        assertTrue(failure is AccountRepository.LocalChallengeAccountMismatch)
+        assertFalse(syncRoundTrip(core, account, "account:2"))
+        assertNull(account.current())
+        assertNull(account.validAccessToken())
+        assertEquals(1L, owner.read())
+        assertNotNull(core.activeChallenge())
+        assertEquals(
+            listOf("/v1/auth/email/verify", "/v1/auth/email/verify"),
+            (0 until server.requestCount).map { server.takeRequest().path },
+        )
+    }
+
+    @Test fun signOutThenAccountLinkAttachDoesNotStartASyncRoundTrip() = runTest {
+        val owner = MemoryOwnerStore()
+        val core = coreThatRefusesToPrepareSync()
+        val account = repo(MemoryStore(), owner, core)
+        enqueueSession(1L)
+
+        assertEquals(1L, account.verify("owner@example.test", "123456").accountId)
+        account.signOut()
+        enqueueSession(2L)
+        val failure = runCatching { account.attach("LINKCODE", "other@example.test", "654321") }.exceptionOrNull()
+
+        assertTrue(failure is AccountRepository.LocalChallengeAccountMismatch)
+        assertFalse(syncRoundTrip(core, account, "account:2"))
+        assertNull(account.current())
+        assertNull(account.validAccessToken())
+        assertEquals(1L, owner.read())
+        assertNotNull(core.activeChallenge())
+        assertEquals(
+            listOf("/v1/auth/email/verify", "/v1/account/link"),
+            (0 until server.requestCount).map { server.takeRequest().path },
+        )
     }
 
     @Test fun existingSessionRecordsTheOwnerOnRestore() = runTest {
@@ -248,6 +298,14 @@ class AccountRepositoryTest {
         owner: MemoryOwnerStore = MemoryOwnerStore(),
         core: DromeCoreClient = MockDromeCore(),
     ) = AccountRepository(DromeApi(server.url("/").toString()), store, owner, core)
+
+    private fun coreThatRefusesToPrepareSync() = object : DromeCoreClient by MockDromeCore() {
+        override suspend fun prepareSync(context: String, limit: Int): CoreSyncPreparation =
+            error("sync round-trip started for $context")
+    }
+
+    private suspend fun syncRoundTrip(core: DromeCoreClient, account: AccountRepository, context: String) =
+        SyncEngine(core, SyncTransport { _, _ -> error("sync round-trip started") }, account).syncNow(context)
 }
 
 private class MemoryStore(var session: SessionTokens? = null) : SessionStore {
