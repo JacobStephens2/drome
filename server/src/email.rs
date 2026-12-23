@@ -105,7 +105,13 @@ fn escape_html(value: &str) -> String {
     out
 }
 
-fn login_code_message(code: &str) -> (String, String, String) {
+struct EmailMessage {
+    subject: String,
+    text: String,
+    html: String,
+}
+
+fn login_code_message(code: &str) -> EmailMessage {
     let subject = format!("{code} is your Drome sign-in code");
     let text = format!(
         "Your Drome sign-in code is {code}.\n\nIt expires in 10 minutes. \
@@ -120,10 +126,14 @@ fn login_code_message(code: &str) -> (String, String, String) {
              If you didn't request it, you can ignore this email.</p>\
          </div>"
     );
-    (subject, text, html)
+    EmailMessage {
+        subject,
+        text,
+        html,
+    }
 }
 
-fn signup_notification_message(new_account_email: Option<&str>) -> (String, String, String) {
+fn signup_notification_message(new_account_email: Option<&str>) -> EmailMessage {
     let who = new_account_email.unwrap_or("(no email shared)");
     let subject = "New Drome account created".to_owned();
     let text = format!("A new Drome account was just created.\n\nEmail: {who}");
@@ -134,17 +144,21 @@ fn signup_notification_message(new_account_email: Option<&str>) -> (String, Stri
            <p><strong>Email:</strong> {who_html}</p>\
          </div>"
     );
-    (subject, text, html)
+    EmailMessage {
+        subject,
+        text,
+        html,
+    }
 }
 
 impl EmailSender for ResendSender {
     fn send_login_code(&self, to: &str, code: &str) -> Result<(), ApiError> {
-        let (subject, text, html) = login_code_message(code);
+        let msg = login_code_message(code);
         self.post(
             to,
-            &subject,
-            &text,
-            &html,
+            &msg.subject,
+            &msg.text,
+            &msg.html,
             "couldn't send the code — try again",
         )
     }
@@ -154,12 +168,12 @@ impl EmailSender for ResendSender {
         to: &str,
         new_account_email: Option<&str>,
     ) -> Result<(), ApiError> {
-        let (subject, text, html) = signup_notification_message(new_account_email);
+        let msg = signup_notification_message(new_account_email);
         self.post(
             to,
-            &subject,
-            &text,
-            &html,
+            &msg.subject,
+            &msg.text,
+            &msg.html,
             "couldn't send signup notification",
         )
     }
@@ -172,7 +186,8 @@ mod tests {
     #[test]
     fn signup_notification_escapes_account_email_in_html() {
         let raw = r#"<b>bold</b>&"q" 'x'@example.test"#;
-        let (_subject, text, html) = signup_notification_message(Some(raw));
+        let msg = signup_notification_message(Some(raw));
+        let (text, html) = (&msg.text, &msg.html);
         assert!(
             !html.contains(raw),
             "raw HTML special characters must not appear verbatim in HTML: {html}"
@@ -193,7 +208,8 @@ mod tests {
     #[test]
     fn login_code_escapes_code_in_html() {
         let raw = "<script>alert(1)</script>";
-        let (_subject, text, html) = login_code_message(raw);
+        let msg = login_code_message(raw);
+        let (text, html) = (&msg.text, &msg.html);
         assert!(
             !html.contains(raw),
             "raw HTML must not appear verbatim in HTML: {html}"
@@ -213,11 +229,11 @@ mod tests {
 
     #[test]
     fn ordinary_email_and_code_are_unchanged_in_html() {
-        let (_s, _t, html) = signup_notification_message(Some("plain.user+tag@example.com"));
+        let html = signup_notification_message(Some("plain.user+tag@example.com")).html;
         assert!(html.contains("plain.user+tag@example.com"), "{html}");
-        let (_s, _t, html) = login_code_message("123456");
+        let html = login_code_message("123456").html;
         assert!(html.contains("123456"), "{html}");
-        let (_s, _t, html) = signup_notification_message(None);
+        let html = signup_notification_message(None).html;
         assert!(html.contains("(no email shared)"), "{html}");
     }
 }
