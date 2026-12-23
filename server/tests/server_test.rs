@@ -3042,23 +3042,18 @@ async fn email_otp_rejects_malformed_address() {
 /// Drives the email-OTP request+verify flow to a minted session, so a test can
 /// then inspect the recorder for the operator signup notification.
 async fn sign_in_email(app: &axum::Router, recorder: &RecordingSender, email: &str) {
-    json_request(
-        app,
-        "POST",
-        "/v1/auth/email/request",
-        None,
-        json!({ "email": email }),
-    )
-    .await;
+    let deliveries = recorder.delivery_count(email);
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        recorder.delivery_count(email),
+        deliveries + 1,
+        "request should deliver a fresh code for {email}"
+    );
     let code = recorder.code_for(email).expect("code recorded");
-    let (status, _) = json_request(
-        app,
-        "POST",
-        "/v1/auth/email/verify",
-        None,
-        json!({ "email": email, "code": code }),
-    )
-    .await;
+    let (status, _) = verify_email_code(app, email, &code).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -3071,7 +3066,8 @@ async fn sign_in_email(app: &axum::Router, recorder: &RecordingSender, email: &s
 #[tokio::test]
 async fn signup_notification_fires_once_per_new_account() {
     let recorder = Arc::new(RecordingSender::default());
-    let srv = test_server_email(true, fixed_clock(1_700_000_000), recorder.clone());
+    let (clock, secs) = adjustable_clock(1_700_000_000);
+    let srv = test_server_email(true, clock, recorder.clone());
 
     // First sign-in for this address creates the account → one notification,
     // carrying the new account's email to the configured operator.
@@ -3081,7 +3077,8 @@ async fn signup_notification_fires_once_per_new_account() {
         vec![("ops@drome.test".to_owned(), Some("new@user.com".to_owned()))],
     );
 
-    // Same address again is a returning login, not a new account — no notify.
+    // Once the resend wait ends, a returning sign-in sends no notification.
+    secs.fetch_add(30, Ordering::SeqCst);
     sign_in_email(&srv.app, &recorder, "new@user.com").await;
     assert_eq!(recorder.signups().len(), 1, "re-auth must not notify again");
 
