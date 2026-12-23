@@ -258,14 +258,14 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
         )
     }
 
-    private func computeWaterState(now: Date) -> WaterState {
-        let today = currentDate(now)
-        let state = computeDayState(date: today)
-        let goalMl = state.waterGoalMl
-        let total = state.waterTotalMl
+    private func computeWaterState(day: DayState, now: Date) -> WaterState {
+        let goalMl = day.waterGoalMl
+        let total = day.waterTotalMl
         let remaining = max(0, goalMl - total)
 
-        let minutesNow = calendar.component(.hour, from: now) * 60 + calendar.component(.minute, from: now)
+        let calendarDay = dayIndex(of: dayFormatter.string(from: now))
+        let minutesNow = (calendarDay - day.dayIndex) * 1_440
+            + calendar.component(.hour, from: now) * 60 + calendar.component(.minute, from: now)
         let windowStart = challenge.wakingStartMinutes
         let windowEnd = challenge.wakingEndMinutes
         let fraction = windowEnd > windowStart
@@ -330,8 +330,7 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
         }
     }
 
-    private func computeSummary(now: Date) -> ChallengeSummary {
-        let todayIdx = dayIndex(of: currentDate(now))
+    private func computeSummary(for todayIdx: Int) -> ChallengeSummary {
         var completeCount = 0
         let lastCounted = min(max(todayIdx, 0), challenge.lengthDays)
         var completeByIndex: [Int: Bool] = [:]
@@ -430,7 +429,11 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
 
     func containerPresets() throws -> [ContainerPreset] {
         lock.lock(); defer { lock.unlock() }
-        return presets.sorted { $0.sortOrder < $1.sortOrder }
+        return sortedPresets
+    }
+
+    private var sortedPresets: [ContainerPreset] {
+        presets.sorted { $0.sortOrder < $1.sortOrder }
     }
 
     func updatePresets(_ newPresets: [ContainerPreset]) throws {
@@ -642,21 +645,50 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
     func today() throws -> TodayState {
         lock.lock(); defer { lock.unlock() }
         let now = Date()
-        let date = currentDate(now)
+        return computeToday(date: currentDate(now), now: now)
+    }
+
+    private func computeToday(date: DayDate, now: Date) -> TodayState {
         let day = computeDayState(date: date)
         return TodayState(
             date: date,
             dayIndex: day.dayIndex,
             weekIndex: (day.dayIndex - 1) / 7 + 1,
             day: day,
-            water: computeWaterState(now: now),
+            water: computeWaterState(day: day, now: now),
             weekExtras: computeWeekExtras(dayIndex: day.dayIndex)
         )
     }
 
     func summary() throws -> ChallengeSummary {
         lock.lock(); defer { lock.unlock() }
-        return computeSummary(now: Date())
+        return computeSummary(for: dayIndex(of: currentDate(Date())))
+    }
+
+    func dayBoardSnapshot() throws -> DayBoardSnapshot? {
+        lock.lock(); defer { lock.unlock() }
+        guard challenge.active else { return nil }
+
+        let now = Date()
+        let date = attributedDate(effectiveDate: nil, now: now)
+        let today = computeToday(date: date, now: now)
+        let previousDay = computeDayState(date: shift(today.date, by: -1))
+        var extraUndoDates: [String: DayDate] = [:]
+        for extra in today.weekExtras {
+            guard let date = extra.doneOnDate else { continue }
+            let day = date == today.date ? today.day : computeDayState(date: date)
+            if day.revocable.extraIds.contains(extra.id) {
+                extraUndoDates[extra.id] = date
+            }
+        }
+        return DayBoardSnapshot(
+            challenge: challenge,
+            today: today,
+            summary: computeSummary(for: today.day.dayIndex),
+            presets: sortedPresets,
+            previousDay: previousDay,
+            extraUndoDates: extraUndoDates
+        )
     }
 
     func calendar(from: DayDate, to: DayDate) throws -> [DayBrief] {
@@ -681,7 +713,9 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
 
     func waterState() throws -> WaterState {
         lock.lock(); defer { lock.unlock() }
-        return computeWaterState(now: Date())
+        let now = Date()
+        let day = computeDayState(date: currentDate(now))
+        return computeWaterState(day: day, now: now)
     }
 
     /// Non-revoked water pours AND signed corrections attributed to `date`
@@ -721,7 +755,7 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
     func shareCard(date: DayDate) throws -> ShareCardData {
         lock.lock(); defer { lock.unlock() }
         let state = computeDayState(date: date)
-        let summary = computeSummary(now: Date())
+        let summary = computeSummary(for: dayIndex(of: currentDate(Date())))
         return ShareCardData(
             date: date,
             // Like the core: clamped to [1, lengthDays]; outOfRange is honest.

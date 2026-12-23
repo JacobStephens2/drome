@@ -109,6 +109,8 @@ protocol DromeCoreClient: AnyObject, Sendable {
     func dayState(date: DayDate) throws -> DayState
     func today() throws -> TodayState
     func summary() throws -> ChallengeSummary
+    /// One consistent read of the day board. Returns nil when there is no active challenge.
+    func dayBoardSnapshot() throws -> DayBoardSnapshot?
     func calendar(from: DayDate, to: DayDate) throws -> [DayBrief]
     func waterState() throws -> WaterState
     /// Every non-revoked water pour attributed to `date` (same attribution as

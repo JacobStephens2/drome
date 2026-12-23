@@ -11,6 +11,10 @@ private enum AccountPlatformTests {
         print("PASS obsolete Apple callbacks cannot publish alerts")
         try failedKeychainDeleteCannotRestore()
         print("PASS failed Keychain deletion cannot restore the signed-out session")
+        try refreshesDayBoardAndClearsItAfterReset()
+        print("PASS populated day board refresh and empty reset")
+        try refreshesDayBoardAfterClosing()
+        print("PASS day board advances after closing the day")
     }
 
     static func ignoresOldAppleCallbacks() {
@@ -60,6 +64,59 @@ private enum AccountPlatformTests {
         precondition(store.load() == newer, "a saved sign-in must replace the pending removal")
         deleteFails = false
         relaunched.clear()
+    }
+
+    static func refreshesDayBoardAndClearsItAfterReset() throws {
+        let core = MockDromeCore()
+        let model = AppModel(core: core)
+        let first = ContainerPreset(id: "glass", name: "Glass", ml: 125, sortOrder: 1)
+        let second = ContainerPreset(id: "bottle", name: "Bottle", ml: 500, sortOrder: 2)
+        try core.updatePresets([second, first])
+        model.refresh()
+        guard let challenge = model.challenge, let today = model.todayState,
+              let yesterday = model.yesterdayState else {
+            preconditionFailure("the demo fixture should populate the day board")
+        }
+        precondition(model.summary?.challengeId == challenge.id)
+        precondition(model.summary?.todayDayIndex == today.dayIndex)
+        precondition(today.dayIndex == 14 && yesterday.dayIndex == 13)
+        precondition(yesterday.waterDone && !yesterday.readingDone)
+        precondition(model.presets == [first, second])
+
+        model.logWater(preset: first)
+        precondition(model.waterState?.totalMl == 2_017 && model.waterState == model.todayState?.water)
+        precondition(model.lastWaterEventUuid != nil)
+        model.logExtraDone(id: "job_application", effectiveDate: yesterday.date)
+        precondition(model.weekExtraRevocableDates == ["job_application": yesterday.date])
+
+        model.logExtraDone(id: "unknown")
+        let alert = model.lastErrorMessage
+        model.refresh()
+        precondition(alert != nil && model.lastErrorMessage == alert)
+
+        try core.resetAllData()
+        model.refresh()
+        precondition(model.challenge == nil && model.todayState == nil && model.summary == nil)
+        precondition(model.waterState == nil && model.yesterdayState == nil && model.presets.isEmpty)
+        precondition(model.weekExtraRevocableDates.isEmpty && model.lastWaterEventUuid == nil)
+        precondition(model.lastErrorMessage == nil)
+    }
+
+    static func refreshesDayBoardAfterClosing() throws {
+        let core = MockDromeCore()
+        let model = AppModel(core: core)
+        model.refresh()
+        guard let oldToday = model.todayState else {
+            preconditionFailure("the demo fixture should populate the day board")
+        }
+
+        model.closeDay()
+        let pour = try core.logWater(ml: 125)
+        model.noteExternalLog(pour)
+        precondition(model.todayState?.date == pour.dayState.date)
+        precondition(model.waterState?.totalMl == 125 && model.waterState?.paceTargetMl == 0)
+        precondition(model.summary?.todayRawDayIndex == oldToday.dayIndex + 1)
+        precondition(model.yesterdayState?.date == oldToday.date && model.yesterdayState?.isClosed == true)
     }
 
     private static func makeSession(store: KeychainSessionStore) -> AccountSession {

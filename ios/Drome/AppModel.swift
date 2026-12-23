@@ -76,11 +76,12 @@ final class AppModel {
 
     // MARK: - Cached projections
 
-    private(set) var challenge: Challenge?
-    private(set) var todayState: TodayState?
-    private(set) var summary: ChallengeSummary?
-    private(set) var waterState: WaterState?
-    private(set) var presets: [ContainerPreset] = []
+    private var dayBoard: DayBoardSnapshot?
+    var challenge: Challenge? { dayBoard?.challenge }
+    var todayState: TodayState? { dayBoard?.today }
+    var summary: ChallengeSummary? { dayBoard?.summary }
+    var waterState: WaterState? { dayBoard?.today.water }
+    var presets: [ContainerPreset] { dayBoard?.presets ?? [] }
 
     /// Set once when a log flips a day to fully complete; the UI presents
     /// CompletionMomentView and clears this afterwards.
@@ -98,7 +99,7 @@ final class AppModel {
     /// Yesterday's projection (today − 1), refreshed alongside today. Drives
     /// the "log for yesterday" affordance: per the contract, yesterday stays
     /// editable until it's closed.
-    private(set) var yesterdayState: DayState?
+    var yesterdayState: DayState? { dayBoard?.previousDay }
 
     /// Most recent user-visible error, if any. Set on every failed intent and
     /// surfaced as an alert at the RootView level; cleared ONLY by explicit
@@ -695,7 +696,7 @@ final class AppModel {
     /// exactly when `revokeTask(.extra(id:), date:)` would succeed there —
     /// extras satisfied only by a backfill flag never appear. Refreshed with
     /// the other projections.
-    private(set) var weekExtraRevocableDates: [String: DayDate] = [:]
+    var weekExtraRevocableDates: [String: DayDate] { dayBoard?.extraUndoDates ?? [:] }
 
     /// The core's per-log water cap; retroactive "met goal" adds are chunked
     /// to stay under it, and WaterView clamps its drag-pour preview to it
@@ -706,51 +707,14 @@ final class AppModel {
 
     func refresh() {
         do {
-            challenge = try client.activeChallenge()
-            guard challenge != nil else {
-                todayState = nil
-                summary = nil
-                waterState = nil
-                presets = []
-                yesterdayState = nil
+            dayBoard = try client.dayBoardSnapshot()
+            if dayBoard == nil {
                 lastWaterEventUuid = nil
-                weekExtraRevocableDates = [:]
                 lastErrorMessage = nil
-                return
             }
-            todayState = try client.today()
-            summary = try client.summary()
-            waterState = try client.waterState()
-            presets = try client.containerPresets()
-            // Yesterday is best-effort: its failure never blocks the board.
-            if let today = todayState?.date, let yesterday = Self.shift(today, by: -1) {
-                yesterdayState = try? client.dayState(date: yesterday)
-            } else {
-                yesterdayState = nil
-            }
-            refreshWeekExtraRevocability()
         } catch {
             lastErrorMessage = "\(error)"
         }
-    }
-
-    /// Weekly-extra toggle-off support: per done extra, find the date its
-    /// live event sits on. Best-effort like yesterday — a lookup failure just
-    /// leaves that extra's toggle-off unavailable (renders plain done).
-    private func refreshWeekExtraRevocability() {
-        var dates: [String: DayDate] = [:]
-        if let today = todayState {
-            for extra in today.weekExtras where extra.doneThisWeek {
-                guard let doneDate = extra.doneOnDate else { continue }
-                let revocable = doneDate == today.date
-                    ? today.day.revocable
-                    : (try? client.dayState(date: doneDate))?.revocable
-                if revocable?.extraIds.contains(extra.id) == true {
-                    dates[extra.id] = doneDate
-                }
-            }
-        }
-        weekExtraRevocableDates = dates
     }
 
     // MARK: - Water intents (anti-chug flow)
@@ -1058,24 +1022,6 @@ final class AppModel {
         WidgetCenter.shared.reloadAllTimelines()
         // Opportunistic sync after any log/revoke-task (no-op when signed out).
         pokeSync()
-    }
-
-    // MARK: - Date plumbing (calendar-date arithmetic only; attribution stays in core)
-
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = Calendar(identifier: .gregorian)
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = .current
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    private static func shift(_ date: DayDate, by days: Int) -> DayDate? {
-        guard let base = dayFormatter.date(from: date),
-              let shifted = Calendar.current.date(byAdding: .day, value: days, to: base)
-        else { return nil }
-        return dayFormatter.string(from: shifted)
     }
 }
 
