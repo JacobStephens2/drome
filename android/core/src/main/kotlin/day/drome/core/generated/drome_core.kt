@@ -691,6 +691,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_create_challenge(
     ): Int
+    external fun uniffi_drome_core_checksum_method_dromestore_day_board_snapshot(
+    ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_day_state(
     ): Int
     external fun uniffi_drome_core_checksum_method_dromestore_export_csv(
@@ -794,6 +796,8 @@ internal object UniffiLib {
     external fun uniffi_drome_core_fn_method_dromestore_container_presets(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_drome_core_fn_method_dromestore_create_challenge(`ptr`: Long,`cfg`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_drome_core_fn_method_dromestore_day_board_snapshot(`ptr`: Long,`now`: RustBuffer.ByValue,`includeHistory`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_drome_core_fn_method_dromestore_day_state(`ptr`: Long,`date`: RustBuffer.ByValue,`now`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -998,6 +1002,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_drome_core_checksum_method_dromestore_create_challenge() != 15512) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_drome_core_checksum_method_dromestore_day_board_snapshot() != 7265) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_drome_core_checksum_method_dromestore_day_state() != 35962) {
@@ -1574,6 +1581,11 @@ public interface DromeStoreInterface {
     
     fun `createChallenge`(`cfg`: NewChallenge): Challenge
     
+    /**
+     * One read of the active challenge and its board at the supplied local instant.
+     */
+    fun `dayBoardSnapshot`(`now`: LocalInstant, `includeHistory`: kotlin.Boolean): DayBoardSnapshot?
+    
     fun `dayState`(`date`: kotlin.String, `now`: LocalInstant): DayState
     
     fun `exportCsv`(`now`: LocalInstant): kotlin.String
@@ -1990,6 +2002,25 @@ open class DromeStore: Disposable, AutoCloseable, DromeStoreInterface
         it,
         
         FfiConverterTypeNewChallenge.lower(`cfg`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * One read of the active challenge and its board at the supplied local instant.
+     */
+    @Throws(DromeException::class)override fun `dayBoardSnapshot`(`now`: LocalInstant, `includeHistory`: kotlin.Boolean): DayBoardSnapshot? {
+            return FfiConverterOptionalTypeDayBoardSnapshot.lift(
+    callWithHandle {
+    uniffiRustCallWithError(DromeException) { _status ->
+    UniffiLib.uniffi_drome_core_fn_method_dromestore_day_board_snapshot(
+        it,
+        
+        FfiConverterTypeLocalInstant.lower(`now`),
+        FfiConverterBoolean.lower(`includeHistory`),_status)
 }
     }
     )
@@ -3016,6 +3047,69 @@ public object FfiConverterTypeContainerPreset: FfiConverterRustBuffer<ContainerP
             FfiConverterString.write(value.`name`, buf)
             FfiConverterLong.write(value.`ml`, buf)
             FfiConverterInt.write(value.`sortOrder`, buf)
+    }
+}
+
+
+
+data class DayBoardSnapshot (
+    var `challenge`: Challenge
+    , 
+    var `today`: TodayState
+    , 
+    var `summary`: ChallengeSummary
+    , 
+    var `presets`: List<ContainerPreset>
+    , 
+    var `previousDay`: DayState?
+    , 
+    var `extraUndoDates`: Map<kotlin.String, kotlin.String>
+    , 
+    var `history`: List<DayBrief>?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDayBoardSnapshot: FfiConverterRustBuffer<DayBoardSnapshot> {
+    override fun read(buf: ByteBuffer): DayBoardSnapshot {
+        return DayBoardSnapshot(
+            FfiConverterTypeChallenge.read(buf),
+            FfiConverterTypeTodayState.read(buf),
+            FfiConverterTypeChallengeSummary.read(buf),
+            FfiConverterSequenceTypeContainerPreset.read(buf),
+            FfiConverterOptionalTypeDayState.read(buf),
+            FfiConverterMapStringString.read(buf),
+            FfiConverterOptionalSequenceTypeDayBrief.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DayBoardSnapshot) = (
+            FfiConverterTypeChallenge.allocationSize(value.`challenge`) +
+            FfiConverterTypeTodayState.allocationSize(value.`today`) +
+            FfiConverterTypeChallengeSummary.allocationSize(value.`summary`) +
+            FfiConverterSequenceTypeContainerPreset.allocationSize(value.`presets`) +
+            FfiConverterOptionalTypeDayState.allocationSize(value.`previousDay`) +
+            FfiConverterMapStringString.allocationSize(value.`extraUndoDates`) +
+            FfiConverterOptionalSequenceTypeDayBrief.allocationSize(value.`history`)
+    )
+
+    override fun write(value: DayBoardSnapshot, buf: ByteBuffer) {
+            FfiConverterTypeChallenge.write(value.`challenge`, buf)
+            FfiConverterTypeTodayState.write(value.`today`, buf)
+            FfiConverterTypeChallengeSummary.write(value.`summary`, buf)
+            FfiConverterSequenceTypeContainerPreset.write(value.`presets`, buf)
+            FfiConverterOptionalTypeDayState.write(value.`previousDay`, buf)
+            FfiConverterMapStringString.write(value.`extraUndoDates`, buf)
+            FfiConverterOptionalSequenceTypeDayBrief.write(value.`history`, buf)
     }
 }
 
@@ -4708,6 +4802,70 @@ public object FfiConverterOptionalTypeChugCheck: FfiConverterRustBuffer<ChugChec
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeDayBoardSnapshot: FfiConverterRustBuffer<DayBoardSnapshot?> {
+    override fun read(buf: ByteBuffer): DayBoardSnapshot? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeDayBoardSnapshot.read(buf)
+    }
+
+    override fun allocationSize(value: DayBoardSnapshot?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeDayBoardSnapshot.allocationSize(value)
+        }
+    }
+
+    override fun write(value: DayBoardSnapshot?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeDayBoardSnapshot.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeDayState: FfiConverterRustBuffer<DayState?> {
+    override fun read(buf: ByteBuffer): DayState? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeDayState.read(buf)
+    }
+
+    override fun allocationSize(value: DayState?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeDayState.allocationSize(value)
+        }
+    }
+
+    override fun write(value: DayState?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeDayState.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeLocalInstant: FfiConverterRustBuffer<LocalInstant?> {
     override fun read(buf: ByteBuffer): LocalInstant? {
         if (buf.get().toInt() == 0) {
@@ -4730,6 +4888,38 @@ public object FfiConverterOptionalTypeLocalInstant: FfiConverterRustBuffer<Local
         } else {
             buf.put(1)
             FfiConverterTypeLocalInstant.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalSequenceTypeDayBrief: FfiConverterRustBuffer<List<DayBrief>?> {
+    override fun read(buf: ByteBuffer): List<DayBrief>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceTypeDayBrief.read(buf)
+    }
+
+    override fun allocationSize(value: List<DayBrief>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceTypeDayBrief.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<DayBrief>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceTypeDayBrief.write(value, buf)
         }
     }
 }
@@ -5010,6 +5200,45 @@ public object FfiConverterSequenceTypeWorkoutEntry: FfiConverterRustBuffer<List<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeWorkoutEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterMapStringString: FfiConverterRustBuffer<Map<kotlin.String, kotlin.String>> {
+    override fun read(buf: ByteBuffer): Map<kotlin.String, kotlin.String> {
+        val len = buf.getInt()
+        return buildMap<kotlin.String, kotlin.String>(len) {
+            repeat(len) {
+                val k = FfiConverterString.read(buf)
+                val v = FfiConverterString.read(buf)
+                this[k] = v
+            }
+        }
+    }
+
+    override fun allocationSize(value: Map<kotlin.String, kotlin.String>): ULong {
+        val spaceForMapSize = 4UL
+        val spaceForChildren = value.map { (k, v) ->
+            FfiConverterString.allocationSize(k) +
+            FfiConverterString.allocationSize(v)
+        }.sum()
+        return spaceForMapSize + spaceForChildren
+    }
+
+    override fun write(value: Map<kotlin.String, kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        // The parens on `(k, v)` here ensure we're calling the right method,
+        // which is important for compatibility with older android devices.
+        // Ref https://blog.danlew.net/2017/03/16/kotlin-puzzler-whose-line-is-it-anyways/
+        value.forEach { (k, v) ->
+            FfiConverterString.write(k, buf)
+            FfiConverterString.write(v, buf)
         }
     }
 }

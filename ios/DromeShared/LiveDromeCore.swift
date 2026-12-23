@@ -286,18 +286,21 @@ final class LiveDromeCore: DromeCoreClient, @unchecked Sendable {
             guard let challenge = try store.activeChallenge() else {
                 throw UniDromeError.NoActiveChallenge(message: "no active challenge")
             }
-            let s = try store.summary(now: Self.nowInstant())
-            // challengeId + ruleset are not part of the core summary record;
-            // they come from the active challenge row.
-            return ChallengeSummary(
-                challengeId: challenge.id,
-                ruleset: Self.ruleset(challenge.ruleset),
-                startDate: s.startDate,
-                lengthDays: Int(s.lengthDays),
-                todayDayIndex: Int(s.todayDayIndex),
-                todayRawDayIndex: Int(s.todayRawDayIndex),
-                daysCompleteCount: Int(s.daysCompleteCount),
-                currentRun: Int(s.currentRun)
+            return Self.challengeSummary(try store.summary(now: Self.nowInstant()), challenge: challenge)
+        }
+    }
+
+    func dayBoardSnapshot() throws -> DayBoardSnapshot? {
+        let now = Self.nowInstant()
+        return try call {
+            guard let board = try store.dayBoardSnapshot(now: now, includeHistory: false) else { return nil }
+            return DayBoardSnapshot(
+                challenge: Self.challenge(board.challenge),
+                today: Self.todayState(board.today),
+                summary: Self.challengeSummary(board.summary, challenge: board.challenge),
+                presets: board.presets.map(Self.preset),
+                previousDay: board.previousDay.map(Self.dayState),
+                extraUndoDates: board.extraUndoDates
             )
         }
     }
@@ -607,6 +610,19 @@ private extension LiveDromeCore {
             day: dayState(t.day),
             water: waterState(t.water),
             weekExtras: t.weekExtras.map(weekExtraState)
+        )
+    }
+
+    static func challengeSummary(_ s: UniChallengeSummary, challenge: UniChallenge) -> ChallengeSummary {
+        ChallengeSummary(
+            challengeId: challenge.id,
+            ruleset: ruleset(challenge.ruleset),
+            startDate: s.startDate,
+            lengthDays: Int(s.lengthDays),
+            todayDayIndex: Int(s.todayDayIndex),
+            todayRawDayIndex: Int(s.todayRawDayIndex),
+            daysCompleteCount: Int(s.daysCompleteCount),
+            currentRun: Int(s.currentRun)
         )
     }
 

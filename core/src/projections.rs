@@ -452,11 +452,7 @@ impl Projection {
         let mut flag_only: Option<NaiveDate> = None;
         for offset in 0..7 {
             let date = self.date_at_index(first_idx + offset)?;
-            if self
-                .days
-                .get(&date)
-                .is_some_and(|d| d.extras.contains(extra_id))
-            {
+            if self.extra_revocable_on(extra_id, date) {
                 return Ok(Some(date));
             }
             if flag_only.is_none()
@@ -473,15 +469,17 @@ impl Projection {
 
     /// True when `extra_id` was done on `date` itself.
     pub fn extra_done_on(&self, extra_id: &str, date: NaiveDate) -> bool {
-        let live = self
-            .days
-            .get(&date)
-            .is_some_and(|d| d.extras.contains(extra_id));
         let backfilled = self
             .backfills
             .get(&date)
             .is_some_and(|b| b.extra_ids.iter().any(|id| id == extra_id));
-        live || backfilled
+        self.extra_revocable_on(extra_id, date) || backfilled
+    }
+
+    pub(crate) fn extra_revocable_on(&self, extra_id: &str, date: NaiveDate) -> bool {
+        self.days
+            .get(&date)
+            .is_some_and(|d| d.extras.contains(extra_id))
     }
 
     /// Count of `core_complete` days inside the challenge range [1, length].
@@ -502,6 +500,9 @@ impl Projection {
     pub fn current_run(&self, today: NaiveDate) -> Result<u32> {
         let end_date = self.date_at_index(i64::from(self.length_days))?;
         let anchor = today.min(end_date);
+        if anchor < self.start_date {
+            return Ok(0);
+        }
         let mut cursor = if self.day_state(anchor).core_complete {
             anchor
         } else {

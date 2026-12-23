@@ -6,6 +6,7 @@ import day.drome.core.generated.PreparedSync
 import day.drome.core.generated.PullResult
 import day.drome.core.generated.SyncContext
 import day.drome.core.generated.SyncResponseChanges
+import day.drome.core.generated.DayBoardSnapshot as StoreDayBoardSnapshot
 import day.drome.core.generated.SyncOutcome as StoreSyncOutcome
 import day.drome.core.generated.WireEvent as StoreWireEvent
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -81,6 +82,9 @@ class LiveDromeCore private constructor(
     override suspend fun setDayCutoff(minutes: Int) = call { it.setDayCutoff(minutes.coerceIn(0, 1_439).toUInt(), now()) }
     override suspend fun setStartDate(startDate: String) = call { it.setStartDate(startDate, now()) }
 
+    override suspend fun dayBoardSnapshot(includeHistory: Boolean) = call {
+        it.dayBoardSnapshot(now(), includeHistory)?.toCoreDayBoardSnapshot()
+    }
     override suspend fun today() = call { it.today(now()) }
     override suspend fun summary() = call { it.summary(now()) }
     override suspend fun dayState(date: String) = call { it.dayState(date, now()) }
@@ -132,6 +136,16 @@ class LiveDromeCore private constructor(
 }
 
 private class StoreSyncContext(val record: SyncContext) : CoreSyncContext
+
+internal fun StoreDayBoardSnapshot.toCoreDayBoardSnapshot() = DayBoardSnapshot(
+    challenge = challenge,
+    today = today,
+    summary = summary,
+    presets = presets,
+    previousDay = previousDay,
+    extraUndoDates = extraUndoDates,
+    history = history,
+)
 
 internal fun PreparedSync.toCoreSyncPreparation() = CoreSyncPreparation(
     localContext = StoreSyncContext(localContext),
