@@ -23,9 +23,9 @@ const SESSION_TTL_SECS: i64 = 30 * 24 * 3_600;
 /// longer per-address failure window (docs/PHASE2.md "Auth").
 const EMAIL_CODE_TTL_SECS: i64 = 10 * 60;
 const MAX_EMAIL_CODE_ATTEMPTS: i64 = 5;
-const EMAIL_CODE_RESEND_COOLDOWN_SECS: i64 = 30;
+pub(crate) const EMAIL_CODE_RESEND_COOLDOWN_SECS: i64 = 30;
 const MAX_EMAIL_ATTEMPTS: i64 = 8;
-const EMAIL_ATTEMPT_WINDOW_SECS: i64 = 15 * 60;
+pub(crate) const EMAIL_ATTEMPT_WINDOW_SECS: i64 = 15 * 60;
 const ACCOUNT_LINK_TTL_SECS: i64 = 5 * 60;
 
 /// A link code is issued only when the session that authenticated the request
@@ -367,7 +367,6 @@ pub async fn email_request(
     let code = {
         let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
         let tx = conn.transaction().map_err(ApiError::internal)?;
-        carry_over_existing_email_code_limits(&tx, &email, now)?;
         let cooling_down: bool = tx
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM email_code_limit
@@ -496,30 +495,6 @@ pub async fn email_verify(
     Ok(Json(resp))
 }
 
-/// Carry over a pending code from before the separate limits table existed.
-/// Its issuance time is the only historical timestamp available for its attempts.
-fn carry_over_existing_email_code_limits(
-    tx: &Transaction<'_>,
-    email: &str,
-    now: i64,
-) -> Result<(), ApiError> {
-    tx.execute(
-        "INSERT OR IGNORE INTO email_code_limit
-             (email, resend_after_epoch, window_ends_at_epoch, failed_attempts)
-         SELECT email, created_at_epoch + ?2,
-                CASE WHEN attempts > 0 THEN created_at_epoch + ?3 ELSE 0 END, attempts
-         FROM email_code WHERE email = ?1 AND created_at_epoch + ?3 > ?4",
-        params![
-            email,
-            EMAIL_CODE_RESEND_COOLDOWN_SECS,
-            EMAIL_ATTEMPT_WINDOW_SECS,
-            now
-        ],
-    )
-    .map_err(ApiError::internal)?;
-    Ok(())
-}
-
 fn email_attempts_exhausted(conn: &Connection, email: &str, now: i64) -> Result<bool, ApiError> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM email_code_limit
@@ -538,7 +513,6 @@ fn redeem_email_code<'a>(
     code: &str,
     now: i64,
 ) -> Result<Transaction<'a>, ApiError> {
-    carry_over_existing_email_code_limits(&tx, email, now)?;
     if email_attempts_exhausted(&tx, email, now)? {
         return Err(ApiError::too_many_requests(
             "too many incorrect codes — wait before requesting a new one",
@@ -797,9 +771,7 @@ pub async fn public_auth_rate_limit(
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(&req, state.trusted_proxy_ip);
-    let key = ip.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
-    state.check_auth_ip_rate_limit(&key)?;
+    state.check_auth_ip_rate_limit(client_ip(&req, state.trusted_proxy_ip))?;
     Ok(next.run(req).await)
 }
 
@@ -812,7 +784,7 @@ fn client_ip(req: &Request, trusted_proxy: Option<IpAddr>) -> Option<IpAddr> {
         let forwarded = req.headers().get_all("x-forwarded-for");
         let client = forwarded
             .iter()
-            .last()
+            .next_back()
             .and_then(|field| field.as_bytes().rsplit(|byte| *byte == b',').next())
             .and_then(|entry| std::str::from_utf8(entry).ok())
             .and_then(|entry| entry.trim().parse::<IpAddr>().ok());

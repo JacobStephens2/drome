@@ -15,8 +15,8 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use common::{
     json_request, json_request_from_peer, json_request_with_body, sign_token,
-    sign_token_with_nonce, test_server, test_server_email, test_server_opts,
-    test_server_with_clock, valid_token, RecordingSender, AUDIENCE, ISSUER,
+    sign_token_with_nonce, test_server, test_server_email, test_server_email_in_dir,
+    test_server_opts, test_server_with_clock, valid_token, RecordingSender, AUDIENCE, ISSUER,
 };
 use drome_core::{
     BackfilledDay, DromeStore, LocalInstant, NewChallenge, PreparedSync, RulesetKind, SyncOutcome,
@@ -1177,8 +1177,9 @@ async fn public_auth_is_ip_rate_limited() {
 }
 
 fn exhaust_auth_bucket(state: &drome_server::AppState, ip: &str) {
+    let ip = ip.parse().unwrap();
     for _ in 0..120 {
-        state.check_auth_ip_rate_limit(ip).unwrap();
+        state.check_auth_ip_rate_limit(Some(ip)).unwrap();
     }
 }
 
@@ -2428,6 +2429,13 @@ fn fixed_clock(secs: i64) -> Clock {
     Arc::new(move || secs)
 }
 
+fn adjustable_clock(start: i64) -> (Clock, Arc<AtomicI64>) {
+    let seconds = Arc::new(AtomicI64::new(start));
+    let clock_seconds = seconds.clone();
+    let clock: Clock = Arc::new(move || clock_seconds.load(Ordering::SeqCst));
+    (clock, seconds)
+}
+
 async fn request_email_code(app: &axum::Router, email: &str) -> (StatusCode, Value) {
     json_request(
         app,
@@ -2461,9 +2469,7 @@ fn mistyped_code(code: &str) -> &str {
 #[tokio::test]
 async fn email_otp_resend_wait_survives_exhaustion_and_redemption() {
     let recorder = Arc::new(RecordingSender::default());
-    let secs = Arc::new(AtomicI64::new(1_700_000_000));
-    let secs_read = secs.clone();
-    let clock: Clock = Arc::new(move || secs_read.load(Ordering::SeqCst));
+    let (clock, secs) = adjustable_clock(1_700_000_000);
     let srv = test_server_email(true, clock, recorder.clone());
     let app = &srv.app;
     let exhausted = "exhausted@example.test";
@@ -2518,21 +2524,32 @@ async fn email_otp_resend_wait_survives_exhaustion_and_redemption() {
 #[tokio::test]
 async fn email_otp_redemption_keeps_the_resend_wait_for_an_existing_code() {
     let recorder = Arc::new(RecordingSender::default());
-    let now = 1_700_000_000;
-    let srv = test_server_email(true, fixed_clock(now), recorder.clone());
+    let now = common::now_epoch();
+    let dir = tempfile::tempdir().expect("tempdir");
     let email = "existing-code@example.test";
     let code = "123456";
     // A pending OTP issued by a server that did not yet store separate limits.
-    srv.state
-        .db
-        .lock()
-        .unwrap()
+    let old_db = rusqlite::Connection::open(dir.path().join("server.sqlite")).unwrap();
+    old_db
+        .execute_batch(
+            "CREATE TABLE email_code (
+             email TEXT PRIMARY KEY,
+             code_hash TEXT NOT NULL,
+             expires_at_epoch INTEGER NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             created_at_epoch INTEGER NOT NULL
+         );",
+        )
+        .unwrap();
+    old_db
         .execute(
             "INSERT INTO email_code (email, code_hash, expires_at_epoch, created_at_epoch)
-         VALUES (?1, ?2, ?3, ?4)",
+             VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![email, drome_server::auth::hash_token(code), now + 600, now],
         )
         .unwrap();
+    drop(old_db);
+    let srv = test_server_email_in_dir(true, fixed_clock(now), recorder.clone(), dir);
 
     assert_eq!(
         verify_email_code(&srv.app, email, code).await.0,
@@ -2546,12 +2563,66 @@ async fn email_otp_redemption_keeps_the_resend_wait_for_an_existing_code() {
 }
 
 #[tokio::test]
+async fn email_otp_starts_a_fresh_window_after_expired_limits_are_pruned() {
+    let start = 1_700_000_000;
+    let (clock, now) = adjustable_clock(start);
+    let sender = Arc::new(RecordingSender::default());
+    let srv = test_server_email(true, clock, sender.clone());
+    let email = "returning-to-inbox@example.test";
+    let app = &srv.app;
+
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let first = sender.code_for(email).unwrap();
+    assert_eq!(
+        verify_email_code(app, email, mistyped_code(&first)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    now.store(start + 800, Ordering::SeqCst);
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let current = sender.code_for(email).unwrap();
+    assert_eq!(
+        verify_email_code(app, email, mistyped_code(&current))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    now.store(start + 901, Ordering::SeqCst);
+    assert_eq!(
+        request_email_code(app, "unrelated@example.test").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        verify_email_code(app, email, mistyped_code(&current))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let window: (i64, i64) = srv
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT window_ends_at_epoch, failed_attempts FROM email_code_limit WHERE email = ?1",
+            [email],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(window, (start + 901 + 900, 1));
+}
+
+#[tokio::test]
 async fn email_otp_attempt_budget_spans_codes_and_recovers() {
     let recorder = Arc::new(RecordingSender::default());
     let start = 1_700_000_000;
-    let secs = Arc::new(AtomicI64::new(start));
-    let secs_read = secs.clone();
-    let clock: Clock = Arc::new(move || secs_read.load(Ordering::SeqCst));
+    let (clock, secs) = adjustable_clock(start);
     let srv = test_server_email(true, clock, recorder.clone());
     let app = &srv.app;
     let email = "mistypes@example.test";
@@ -2653,9 +2724,7 @@ async fn email_otp_attempt_budget_spans_codes_and_recovers() {
 #[tokio::test]
 async fn email_otp_responses_match_for_new_and_returning_addresses() {
     let recorder = Arc::new(RecordingSender::default());
-    let secs = Arc::new(AtomicI64::new(1_700_000_000));
-    let secs_read = secs.clone();
-    let clock: Clock = Arc::new(move || secs_read.load(Ordering::SeqCst));
+    let (clock, secs) = adjustable_clock(1_700_000_000);
     let srv = test_server_email(true, clock, recorder.clone());
     let app = &srv.app;
     let returning = "returning@example.test";
@@ -2735,9 +2804,7 @@ async fn email_otp_request_then_verify_mints_a_working_session() {
 #[tokio::test]
 async fn account_link_attaches_email_without_creating_a_second_account() {
     let recorder = Arc::new(RecordingSender::default());
-    let secs = Arc::new(AtomicI64::new(1_700_000_000));
-    let secs_read = secs.clone();
-    let clock: Clock = Arc::new(move || secs_read.load(Ordering::SeqCst));
+    let (clock, secs) = adjustable_clock(1_700_000_000);
     let srv = test_server_email(true, clock, recorder.clone());
 
     json_request(

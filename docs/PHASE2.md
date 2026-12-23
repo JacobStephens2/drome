@@ -11,17 +11,14 @@ commit. Product scope: plan.md "Phase 2" + "Server infrastructure (IaC)" + "GitO
 server/          Rust crate `drome-server` (Axum) — accounts, sync, groups
 infra/           OpenTofu root module (authored now, applied at deploy milestone)
 deploy/          compose.yml, litestream.yml, .env.template, deploy.sh, drome-deploy
-.github/workflows/server-ci.yml   test + amd64 image → GHCR (path-filtered)
+.github/workflows/server-ci.yml   server tests (path-filtered)
+.github/workflows/server-deploy.yml   amd64 image → GHCR → stephens.page
 .github/workflows/infra-ci.yml    tofu fmt/validate/plan on PR; apply behind environment approval
 ```
 
-Dev process (plan.md, decided): local loop = `cargo run -p drome-server` with a SQLite
-file beside it, iOS simulator pointed at `http://localhost:8080`; NO local Docker (Apple
-Silicon vs amd64 target); CI is the only image builder; Litestream is a production
-sidecar only; deploy dry-runs to the stephens.page droplet; the IaC droplet is the real
-target. (Historical note: `tofu` was originally CI-only under Santa, then locally
-allowlisted 2026-07-05; as of 2026-07-20 Jacob's Mac runs no Santa at all — tofu and
-providers run locally without ceremony. CI remains the apply path.)
+For local development, run `cargo run -p drome-server` with a SQLite file and point
+the iOS simulator at `http://localhost:8080`. CI builds the production container.
+Litestream runs as a production sidecar on stephens.page.
 
 ## Sync protocol (the heart — same event-sourcing spine as Phase 1)
 
@@ -186,23 +183,15 @@ projections never sync, they recompute.
 
 ## Infra & deploy
 
-Everything per plan.md "Server infrastructure (IaC)" and "GitOps" verbatim (droplet,
-volume, reserved IP, firewall-by-tag, monitor alerts, uptime check, R2 buckets, CF DNS
-zone, encrypted OpenTofu state in R2, push-based deploys, IMAGE_TAG=git SHA, rollback =
-re-run with earlier SHA, litestream restore-before-up guard). **All authored; nothing
-applied** — no cloud creds live in this repo.
+Production runs on stephens.page behind Apache. GitHub Actions publishes images
+tagged by commit SHA, and `drome-deploy` switches the host to the selected image.
+Deploying an earlier SHA rolls back the application image.
 
 ### The real files
 
-- **`infra/`** — one OpenTofu root module. `versions.tf` (OpenTofu ≥1.12; DO `~>2.93`,
-  Cloudflare `~>5.21`), `backend.tf` (S3 backend → R2 with `use_lockfile` + AES-GCM/PBKDF2
-  state encryption), `providers.tf`, `variables.tf` (every secret is a no-default var),
-  `project.tf`, `network.tf` (VPC, reserved IP, firewall-by-tag), `droplet.tf`,
-  `storage.tf` (data volume, `prevent_destroy`), `dns.tf` (CF zone + apex A + CAA + two R2
-  buckets + per-bucket scoped tokens), `monitoring.tf` (CPU/mem/disk alerts, `/healthz`
-  uptime check), `outputs.tf`, `templates/cloud-init.yaml.tftpl`. Verify locally with
-  `tofu fmt`; `tofu validate` runs in CI (Santa SIGKILLs the provider plugins on the Mac).
-  `infra/README.md` has the full bootstrap runbook + recreate drills.
+- **`infra/`** — OpenTofu manages the Cloudflare zone and DNS records, the R2
+  buckets and scoped tokens, and the DigitalOcean uptime check. See the current
+  [infrastructure runbook](../infra/README.md) for local checks and recovery.
 - **`deploy/`** — `compose.yml` (drome-server + Litestream sidecar with a shared data
   directory), `litestream.yml` (SQLite → R2), `.env.template` (placeholders), and
   `deploy.sh` / `drome-deploy` (push deploy + the restore-before-up guard).
@@ -232,11 +221,15 @@ the Docker network changes. Keep the port published to host loopback and allow o
 trusted processes to reach it through the host gateway. Direct local development
 leaves `DROME_TRUSTED_PROXY_IP` unset and uses the socket peer for all requests.
 
-Set the peer in `.env` before installing the updated `compose.yml` on the host.
-Copy that file to `/srv/drome/compose.yml` and apply it with `docker compose up -d`.
+Stage the host configuration before merging the server update, since a push to
+`main` can automatically deploy the image. Set the confirmed peer in `.env`, copy the
+updated file to `/srv/drome/compose.yml`, and apply it with `docker compose up -d`.
 The SHA deploy script updates the image tag in `.env` and leaves host configuration in place.
 
 ### Original IaC bootstrap checklist
+
+This checklist records the original dedicated-droplet plan. Follow the
+[current infrastructure runbook](../infra/README.md) for operations.
 
 1. **Hand-make the state store** (never managed by the stack it stores): create an R2
    bucket `drome-tofu-state`; create an R2 API token scoped to it; note its S3 **Access
@@ -271,7 +264,7 @@ HSTS-preloaded so cert issuance is on the critical path; the apply creates it, s
 zone/records settle before the first deploy. Universal SSL adds partner-CA CAA records, so a
 strict LE-only lockdown is not available.
 
-## Sequencing
+## Original Phase 2 sequencing
 
 1. **Contracts + scaffold** (this doc, dirs, CI stubs).
 2. **Core sync module + server sync/auth skeleton** with the round-trip integration test

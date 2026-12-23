@@ -3,6 +3,7 @@
 //! validation come from `drome-core` (path dependency).
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -76,7 +77,7 @@ pub struct AppState {
     buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
     /// Separate namespace so anonymous-auth throttling never interacts with the
     /// per-token buckets (an IP flood can't evict a real user's bucket).
-    auth_ip_buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
+    auth_ip_buckets: Arc<Mutex<HashMap<Option<IpAddr>, TokenBucket>>>,
 }
 
 impl AppState {
@@ -184,12 +185,11 @@ impl AppState {
     }
 
     /// Consumes one token from `ip`'s anonymous-auth bucket; 429 when empty.
-    /// Keyed on the client IP so the unauthenticated `/v1/auth/*` surface has
-    /// backpressure independent of the per-token limiter.
-    pub fn check_auth_ip_rate_limit(&self, ip: &str) -> Result<(), ApiError> {
+    /// Requests without socket metadata share a bucket.
+    pub fn check_auth_ip_rate_limit(&self, ip: Option<IpAddr>) -> Result<(), ApiError> {
         consume_token(
             &self.auth_ip_buckets,
-            ip.to_owned(),
+            ip,
             self.now_epoch(),
             AUTH_IP_BUCKET_CAPACITY,
             AUTH_IP_REFILL_PER_SEC,
@@ -201,9 +201,9 @@ impl AppState {
 /// Shared token-bucket consume: refill by elapsed time, take one token, 429 if
 /// empty. Sweeps buckets idle past the refill horizon once the map is large so
 /// it stays bounded regardless of how many distinct keys are ever presented.
-fn consume_token(
-    buckets: &Mutex<HashMap<String, TokenBucket>>,
-    key: String,
+fn consume_token<K: Eq + Hash>(
+    buckets: &Mutex<HashMap<K, TokenBucket>>,
+    key: K,
     now: i64,
     capacity: f64,
     refill_per_sec: f64,

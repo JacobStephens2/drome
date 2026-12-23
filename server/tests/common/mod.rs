@@ -234,7 +234,21 @@ pub fn test_server_email(
     clock: Clock,
     sender: Arc<dyn EmailSender>,
 ) -> TestServer {
-    let dir = tempfile::tempdir().expect("tempdir");
+    test_server_email_in_dir(
+        beta_all_entitled,
+        clock,
+        sender,
+        tempfile::tempdir().expect("tempdir"),
+    )
+}
+
+/// Allows migration tests to provide a database before opening the router.
+pub fn test_server_email_in_dir(
+    beta_all_entitled: bool,
+    clock: Clock,
+    sender: Arc<dyn EmailSender>,
+    dir: TempDir,
+) -> TestServer {
     let path = dir
         .path()
         .join("server.sqlite")

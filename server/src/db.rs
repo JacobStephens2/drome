@@ -6,8 +6,9 @@
 use std::time::Duration;
 
 use rand::RngCore;
-use rusqlite::Connection;
+use rusqlite::{params, Connection, TransactionBehavior};
 
+use crate::auth::{EMAIL_ATTEMPT_WINDOW_SECS, EMAIL_CODE_RESEND_COOLDOWN_SECS};
 use crate::error::ApiError;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -126,8 +127,8 @@ CREATE TABLE IF NOT EXISTS entitlement (
 -- Pending email six-digit OTP codes (docs/PHASE2.md \"Auth\"). ONE row per
 -- email (a new request replaces the prior code), the code stored ONLY as a
 -- SHA-256 hash. `attempts` caps guessing; `expires_at_epoch` bounds the window;
--- `created_at_epoch` identifies the generation for delivery cleanup. The row is deleted on success,
--- expiry, or attempt exhaustion — it never becomes an account by itself.
+-- `created_at_epoch` identifies the generation for delivery cleanup. The row
+-- is deleted on success, expiry, or attempt exhaustion.
 CREATE TABLE IF NOT EXISTS email_code (
     email TEXT PRIMARY KEY,
     code_hash TEXT NOT NULL,
@@ -135,18 +136,6 @@ CREATE TABLE IF NOT EXISTS email_code (
     attempts INTEGER NOT NULL DEFAULT 0,
     created_at_epoch INTEGER NOT NULL
 );
-
--- Limits outlive the pending code. Both deadlines are independent so a resend
--- changes only the cooldown, and an incorrect code changes only the budget.
-CREATE TABLE IF NOT EXISTS email_code_limit (
-    email TEXT PRIMARY KEY,
-    resend_after_epoch INTEGER NOT NULL DEFAULT 0,
-    window_ends_at_epoch INTEGER NOT NULL DEFAULT 0,
-    failed_attempts INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_email_code_limit_expiry
-    ON email_code_limit (MAX(resend_after_epoch, window_ends_at_epoch));
 
 -- Provider-qualified identities allow attach-first cross-platform linking
 -- without moving or merging any challenge data. `account.apple_sub` remains
@@ -172,7 +161,7 @@ CREATE INDEX IF NOT EXISTS idx_account_link_account ON account_link_code(account
 
 /// Opens the server DB (WAL, foreign keys on) and runs migrations.
 pub fn open(db_path: &str) -> Result<Connection, ApiError> {
-    let conn = Connection::open(db_path).map_err(ApiError::internal)?;
+    let mut conn = Connection::open(db_path).map_err(ApiError::internal)?;
     let _mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .map_err(ApiError::internal)?;
@@ -184,9 +173,52 @@ pub fn open(db_path: &str) -> Result<Connection, ApiError> {
         .map_err(ApiError::internal)?;
     conn.execute_batch(MIGRATIONS_SQL)
         .map_err(ApiError::internal)?;
+    ensure_email_code_limits(&mut conn)?;
     ensure_membership_display_name(&conn)?;
     ensure_membership_member_handle(&conn)?;
     Ok(conn)
+}
+
+/// Create the limits and import pending legacy code state in one transaction.
+/// The table's presence marks completion. An expired limit can then be pruned
+/// while its code is still pending without importing its attempts again.
+fn ensure_email_code_limits(conn: &mut Connection) -> Result<(), ApiError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(ApiError::internal)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'email_code_limit')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(ApiError::internal)?;
+    if !exists {
+        tx.execute_batch(
+            "CREATE TABLE email_code_limit (
+                 email TEXT PRIMARY KEY,
+                 resend_after_epoch INTEGER NOT NULL DEFAULT 0,
+                 window_ends_at_epoch INTEGER NOT NULL DEFAULT 0,
+                 failed_attempts INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX idx_email_code_limit_expiry
+                 ON email_code_limit (MAX(resend_after_epoch, window_ends_at_epoch));",
+        )
+        .map_err(ApiError::internal)?;
+        // Issuance is the only timestamp available for legacy attempts.
+        tx.execute(
+            "INSERT INTO email_code_limit
+                 (email, resend_after_epoch, window_ends_at_epoch, failed_attempts)
+             SELECT email, created_at_epoch + ?1,
+                    CASE WHEN attempts > 0 THEN created_at_epoch + ?2 ELSE 0 END, attempts
+             FROM email_code
+             WHERE created_at_epoch + ?1 > unixepoch()
+                OR (attempts > 0 AND created_at_epoch + ?2 > unixepoch())",
+            params![EMAIL_CODE_RESEND_COOLDOWN_SECS, EMAIL_ATTEMPT_WINDOW_SECS],
+        )
+        .map_err(ApiError::internal)?;
+    }
+    tx.commit().map_err(ApiError::internal)
 }
 
 /// Idempotently adds `membership.display_name` to a dev DB created before
