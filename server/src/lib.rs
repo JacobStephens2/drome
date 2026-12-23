@@ -3,6 +3,8 @@
 //! validation come from `drome-core` (path dependency).
 
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -64,6 +66,8 @@ pub struct AppState {
     /// jacob@stephens.page (env `DROME_SIGNUP_NOTIFY_TO`, empty = off).
     signup_notify_to: Option<String>,
     pub beta_all_entitled: bool,
+    /// Direct socket peer allowed to supply the Apache client address.
+    trusted_proxy_ip: Option<IpAddr>,
     /// Local-dev auth affordance (`POST /v1/auth/dev`). OFF by default so a
     /// default (production) configuration can never mint synthetic sessions;
     /// `main` only flips it on when `DROME_DEV_AUTH=1`. When false the route is
@@ -73,7 +77,7 @@ pub struct AppState {
     buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
     /// Separate namespace so anonymous-auth throttling never interacts with the
     /// per-token buckets (an IP flood can't evict a real user's bucket).
-    auth_ip_buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
+    auth_ip_buckets: Arc<Mutex<HashMap<Option<IpAddr>, TokenBucket>>>,
 }
 
 impl AppState {
@@ -88,6 +92,7 @@ impl AppState {
             email_sender: Arc::new(LogSender),
             signup_notify_to: None,
             beta_all_entitled,
+            trusted_proxy_ip: None,
             dev_auth: false,
             clock: Arc::new(system_now),
             buckets: Arc::new(Mutex::new(HashMap::new())),
@@ -98,6 +103,11 @@ impl AppState {
     /// Overrides the clock (tests only).
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_trusted_proxy_ip(mut self, ip: Option<IpAddr>) -> Self {
+        self.trusted_proxy_ip = ip.map(|ip| ip.to_canonical());
         self
     }
 
@@ -175,12 +185,11 @@ impl AppState {
     }
 
     /// Consumes one token from `ip`'s anonymous-auth bucket; 429 when empty.
-    /// Keyed on the client IP so the unauthenticated `/v1/auth/*` surface has
-    /// backpressure independent of the per-token limiter.
-    pub fn check_auth_ip_rate_limit(&self, ip: &str) -> Result<(), ApiError> {
+    /// Requests without socket metadata share a bucket.
+    pub fn check_auth_ip_rate_limit(&self, ip: Option<IpAddr>) -> Result<(), ApiError> {
         consume_token(
             &self.auth_ip_buckets,
-            ip.to_owned(),
+            ip,
             self.now_epoch(),
             AUTH_IP_BUCKET_CAPACITY,
             AUTH_IP_REFILL_PER_SEC,
@@ -192,9 +201,9 @@ impl AppState {
 /// Shared token-bucket consume: refill by elapsed time, take one token, 429 if
 /// empty. Sweeps buckets idle past the refill horizon once the map is large so
 /// it stays bounded regardless of how many distinct keys are ever presented.
-fn consume_token(
-    buckets: &Mutex<HashMap<String, TokenBucket>>,
-    key: String,
+fn consume_token<K: Eq + Hash>(
+    buckets: &Mutex<HashMap<K, TokenBucket>>,
+    key: K,
     now: i64,
     capacity: f64,
     refill_per_sec: f64,

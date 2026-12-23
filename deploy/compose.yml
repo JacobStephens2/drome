@@ -22,6 +22,7 @@ services:
       # DB path is INSIDE the container, on the bind-mounted data dir.
       DROME_DB: /data/drome/drome-server.sqlite
       DROME_BIND: 0.0.0.0:8080
+      DROME_TRUSTED_PROXY_IP: ${DROME_TRUSTED_PROXY_IP:?set the Apache peer IP as seen by the container}
       BETA_ALL_ENTITLED: ${BETA_ALL_ENTITLED:-true}
       # DROME_DEV_AUTH is intentionally NEVER set here: the dev auth route must
       # not exist in production (docs/PHASE2.md).

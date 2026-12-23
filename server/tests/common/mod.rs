@@ -2,9 +2,11 @@
 //! identity tokens, and a JSON request helper over `tower::ServiceExt`.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use drome_server::email::EmailSender;
@@ -179,7 +181,7 @@ pub fn test_server_with_clock(beta_all_entitled: bool, now_epoch: i64) -> TestSe
 /// (normalized) recipient — so a test can read the code and redeem it.
 #[derive(Default)]
 pub struct RecordingSender {
-    codes: Mutex<HashMap<String, String>>,
+    codes: Mutex<HashMap<String, Vec<String>>>,
     /// Signup notifications: (operator recipient, new account's email or None).
     signups: Mutex<Vec<(String, Option<String>)>>,
 }
@@ -187,7 +189,11 @@ pub struct RecordingSender {
 impl RecordingSender {
     /// The last code recorded for `email`, if any.
     pub fn code_for(&self, email: &str) -> Option<String> {
-        self.codes.lock().unwrap().get(email).cloned()
+        self.codes.lock().unwrap().get(email)?.last().cloned()
+    }
+
+    pub fn delivery_count(&self, email: &str) -> usize {
+        self.codes.lock().unwrap().get(email).map_or(0, Vec::len)
     }
 
     /// Every signup notification recorded so far, in order.
@@ -201,7 +207,9 @@ impl EmailSender for RecordingSender {
         self.codes
             .lock()
             .unwrap()
-            .insert(to.to_owned(), code.to_owned());
+            .entry(to.to_owned())
+            .or_default()
+            .push(code.to_owned());
         Ok(())
     }
 
@@ -226,7 +234,21 @@ pub fn test_server_email(
     clock: Clock,
     sender: Arc<dyn EmailSender>,
 ) -> TestServer {
-    let dir = tempfile::tempdir().expect("tempdir");
+    test_server_email_in_dir(
+        beta_all_entitled,
+        clock,
+        sender,
+        tempfile::tempdir().expect("tempdir"),
+    )
+}
+
+/// Allows migration tests to provide a database before opening the router.
+pub fn test_server_email_in_dir(
+    beta_all_entitled: bool,
+    clock: Clock,
+    sender: Arc<dyn EmailSender>,
+    dir: TempDir,
+) -> TestServer {
     let path = dir
         .path()
         .join("server.sqlite")
@@ -249,36 +271,26 @@ pub fn test_server_email(
     }
 }
 
-/// Fires one JSON request carrying an `X-Forwarded-For` (the source the server
-/// keys anonymous-auth rate limiting on behind Caddy). Always POST, no bearer.
-pub async fn json_request_xff(
+/// Fires one anonymous JSON POST with transport-supplied socket metadata.
+pub async fn json_request_from_peer(
     app: &Router,
     uri: &str,
-    xff: &str,
+    peer: SocketAddr,
+    forwarded_for: &[&str],
     body: Value,
 ) -> (StatusCode, Value) {
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method("POST")
         .uri(uri)
         .header("content-type", "application/json")
-        .header("x-forwarded-for", xff)
+        .extension(ConnectInfo(peer));
+    for value in forwarded_for {
+        request = request.header("x-forwarded-for", *value);
+    }
+    let request = request
         .body(Body::from(serde_json::to_vec(&body).expect("body json")))
         .expect("build request");
-    let response = app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("oneshot response");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
-        .await
-        .expect("read body");
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-    };
-    (status, value)
+    json_response(app, request).await
 }
 
 /// Fires one JSON request at the app and returns (status, parsed JSON body).
@@ -308,7 +320,10 @@ pub async fn json_request_with_body(
     if let Some(t) = token {
         builder = builder.header("authorization", format!("Bearer {t}"));
     }
-    let request = builder.body(body).expect("build request");
+    json_response(app, builder.body(body).expect("build request")).await
+}
+
+async fn json_response(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(request)

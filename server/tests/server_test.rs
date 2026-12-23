@@ -7,15 +7,16 @@ mod common;
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::StatusCode;
 use common::{
-    json_request, json_request_with_body, json_request_xff, sign_token, sign_token_with_nonce,
-    test_server, test_server_email, test_server_opts, test_server_with_clock, valid_token,
-    RecordingSender, AUDIENCE, ISSUER,
+    json_request, json_request_from_peer, json_request_with_body, sign_token,
+    sign_token_with_nonce, test_server, test_server_email, test_server_email_in_dir,
+    test_server_opts, test_server_with_clock, valid_token, RecordingSender, AUDIENCE, ISSUER,
 };
 use drome_core::{
     BackfilledDay, DromeStore, LocalInstant, NewChallenge, PreparedSync, RulesetKind, SyncOutcome,
@@ -1133,17 +1134,18 @@ async fn refresh_rejects_expired_session() {
 
 #[tokio::test]
 async fn public_auth_is_ip_rate_limited() {
-    let srv = test_server(true);
+    let srv = test_server_with_clock(true, 1_700_000_000);
 
     // Hammer /v1/auth/apple from ONE IP with garbage tokens (each rejected fast
     // but still consuming an IP token). Once the bucket drains, the IP is 429'd
     // before the handler runs — the anonymous surface has backpressure.
     let mut saw_429 = false;
     for _ in 0..140 {
-        let (status, _b) = json_request_xff(
+        let (status, _b) = json_request_from_peer(
             &srv.app,
             "/v1/auth/apple",
-            "203.0.113.7",
+            "203.0.113.7:12345".parse().unwrap(),
+            &[],
             json!({ "identity_token": "garbage" }),
         )
         .await;
@@ -1159,10 +1161,11 @@ async fn public_auth_is_ip_rate_limited() {
 
     // A DIFFERENT IP is unaffected (per-IP isolation): its garbage token is
     // processed to a 401, not blanket-429'd.
-    let (status, _b) = json_request_xff(
+    let (status, _b) = json_request_from_peer(
         &srv.app,
         "/v1/auth/apple",
-        "198.51.100.42",
+        "198.51.100.42:12345".parse().unwrap(),
+        &[],
         json!({ "identity_token": "garbage" }),
     )
     .await;
@@ -1171,6 +1174,68 @@ async fn public_auth_is_ip_rate_limited() {
         StatusCode::UNAUTHORIZED,
         "a fresh IP must not be throttled"
     );
+}
+
+fn exhaust_auth_bucket(state: &drome_server::AppState, ip: &str) {
+    let ip = ip.parse().unwrap();
+    for _ in 0..120 {
+        state.check_auth_ip_rate_limit(Some(ip)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn public_auth_forwarded_address_requires_a_trusted_peer() {
+    for trusted_proxy in [None, Some("192.0.2.1".parse().unwrap())] {
+        let srv = test_server_with_clock(true, 1_700_000_000);
+        let app =
+            drome_server::build_router(srv.state.clone().with_trusted_proxy_ip(trusted_proxy));
+        exhaust_auth_bucket(&srv.state, "127.0.0.1");
+        let (status, _) = json_request_from_peer(
+            &app,
+            "/v1/auth/apple",
+            "127.0.0.1:12345".parse().unwrap(),
+            &["192.0.2.10"],
+            json!({"identity_token": "invalid-test-token"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+#[tokio::test]
+async fn public_auth_uses_the_address_appended_by_the_proxy() {
+    let srv = test_server_with_clock(true, 1_700_000_000);
+    let state = srv
+        .state
+        .clone()
+        .with_trusted_proxy_ip(Some("192.0.2.1".parse().unwrap()));
+    let app = drome_server::build_router(state);
+    exhaust_auth_bucket(&srv.state, "2001:db8::5");
+    for forwarded in [
+        &["203.0.113.12, 2001:0db8::5"][..],
+        &["192.0.2.10", "203.0.113.12, 2001:0db8::5"][..],
+    ] {
+        let (status, _) = json_request_from_peer(
+            &app,
+            "/v1/auth/apple",
+            "192.0.2.1:12345".parse().unwrap(),
+            forwarded,
+            json!({"identity_token": "invalid-test-token"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    exhaust_auth_bucket(&srv.state, "192.0.2.1");
+    let (status, _) = json_request_from_peer(
+        &app,
+        "/v1/auth/apple",
+        "192.0.2.1:12345".parse().unwrap(),
+        &["192.0.2.10, invalid-ip"],
+        json!({"identity_token": "invalid-test-token"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -2364,6 +2429,322 @@ fn fixed_clock(secs: i64) -> Clock {
     Arc::new(move || secs)
 }
 
+fn adjustable_clock(start: i64) -> (Clock, Arc<AtomicI64>) {
+    let seconds = Arc::new(AtomicI64::new(start));
+    let clock_seconds = seconds.clone();
+    let clock: Clock = Arc::new(move || clock_seconds.load(Ordering::SeqCst));
+    (clock, seconds)
+}
+
+async fn request_email_code(app: &axum::Router, email: &str) -> (StatusCode, Value) {
+    json_request(
+        app,
+        "POST",
+        "/v1/auth/email/request",
+        None,
+        json!({"email": email}),
+    )
+    .await
+}
+
+async fn verify_email_code(app: &axum::Router, email: &str, code: &str) -> (StatusCode, Value) {
+    json_request(
+        app,
+        "POST",
+        "/v1/auth/email/verify",
+        None,
+        json!({"email": email, "code": code}),
+    )
+    .await
+}
+
+fn mistyped_code(code: &str) -> &str {
+    if code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    }
+}
+
+#[tokio::test]
+async fn email_otp_resend_wait_survives_exhaustion_and_redemption() {
+    let recorder = Arc::new(RecordingSender::default());
+    let (clock, secs) = adjustable_clock(1_700_000_000);
+    let srv = test_server_email(true, clock, recorder.clone());
+    let app = &srv.app;
+    let exhausted = "exhausted@example.test";
+    let redeemed = "redeemed@example.test";
+
+    assert_eq!(
+        request_email_code(app, exhausted).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let code = recorder.code_for(exhausted).unwrap();
+    for _ in 0..5 {
+        assert_eq!(
+            verify_email_code(app, exhausted, mistyped_code(&code))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        request_email_code(app, redeemed).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let code = recorder.code_for(redeemed).unwrap();
+    assert_eq!(
+        verify_email_code(app, redeemed, &code).await.0,
+        StatusCode::OK
+    );
+
+    secs.fetch_add(29, Ordering::SeqCst);
+    for email in [exhausted, redeemed] {
+        assert_eq!(
+            request_email_code(app, email).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(recorder.delivery_count(email), 1, "resend wait for {email}");
+    }
+
+    secs.fetch_add(1, Ordering::SeqCst);
+    for email in [exhausted, redeemed] {
+        assert_eq!(
+            request_email_code(app, email).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            recorder.delivery_count(email),
+            2,
+            "resend at 30 seconds for {email}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn email_otp_redemption_keeps_the_resend_wait_for_an_existing_code() {
+    let recorder = Arc::new(RecordingSender::default());
+    let now = common::now_epoch();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let email = "existing-code@example.test";
+    let code = "123456";
+    // A pending OTP issued by a server that did not yet store separate limits.
+    let old_db = rusqlite::Connection::open(dir.path().join("server.sqlite")).unwrap();
+    old_db
+        .execute_batch(
+            "CREATE TABLE email_code (
+             email TEXT PRIMARY KEY,
+             code_hash TEXT NOT NULL,
+             expires_at_epoch INTEGER NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             created_at_epoch INTEGER NOT NULL
+         );",
+        )
+        .unwrap();
+    old_db
+        .execute(
+            "INSERT INTO email_code (email, code_hash, expires_at_epoch, created_at_epoch)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![email, drome_server::auth::hash_token(code), now + 600, now],
+        )
+        .unwrap();
+    drop(old_db);
+    let srv = test_server_email_in_dir(true, fixed_clock(now), recorder.clone(), dir);
+
+    assert_eq!(
+        verify_email_code(&srv.app, email, code).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request_email_code(&srv.app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(recorder.delivery_count(email), 0);
+}
+
+#[tokio::test]
+async fn email_otp_starts_a_fresh_window_after_expired_limits_are_pruned() {
+    let start = 1_700_000_000;
+    let (clock, now) = adjustable_clock(start);
+    let sender = Arc::new(RecordingSender::default());
+    let srv = test_server_email(true, clock, sender.clone());
+    let email = "returning-to-inbox@example.test";
+    let app = &srv.app;
+
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let first = sender.code_for(email).unwrap();
+    assert_eq!(
+        verify_email_code(app, email, mistyped_code(&first)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    now.store(start + 800, Ordering::SeqCst);
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let current = sender.code_for(email).unwrap();
+    assert_eq!(
+        verify_email_code(app, email, mistyped_code(&current))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    now.store(start + 901, Ordering::SeqCst);
+    assert_eq!(
+        request_email_code(app, "unrelated@example.test").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        verify_email_code(app, email, mistyped_code(&current))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let window: (i64, i64) = srv
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT window_ends_at_epoch, failed_attempts FROM email_code_limit WHERE email = ?1",
+            [email],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(window, (start + 901 + 900, 1));
+}
+
+#[tokio::test]
+async fn email_otp_attempt_budget_spans_codes_and_recovers() {
+    let recorder = Arc::new(RecordingSender::default());
+    let start = 1_700_000_000;
+    let (clock, secs) = adjustable_clock(start);
+    let srv = test_server_email(true, clock, recorder.clone());
+    let app = &srv.app;
+    let email = "mistypes@example.test";
+
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let first = recorder.code_for(email).unwrap();
+    for _ in 0..5 {
+        assert_eq!(
+            verify_email_code(app, email, mistyped_code(&first)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    secs.fetch_add(30, Ordering::SeqCst);
+    assert_eq!(
+        request_email_code(app, " Mistypes@Example.Test ").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let second = recorder.code_for(email).unwrap();
+    assert_eq!(recorder.delivery_count(email), 2);
+    for _ in 0..2 {
+        assert_eq!(
+            verify_email_code(app, email, mistyped_code(&second))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let owner = authenticate(app, "budget-owner").await;
+    let (status, body) = json_request(
+        app,
+        "POST",
+        "/v1/account/link/code",
+        Some(&owner),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let link_code = body["link_code"].as_str().unwrap();
+    let (status, _) = json_request(
+        app,
+        "POST",
+        "/v1/account/link",
+        None,
+        json!({"link_code": link_code, "email": email, "code": mistyped_code(&second)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (blocked, _) = verify_email_code(app, email, &second).await;
+    assert_eq!(blocked, StatusCode::TOO_MANY_REQUESTS);
+    let (blocked, _) = json_request(
+        app,
+        "POST",
+        "/v1/account/link",
+        None,
+        json!({"link_code": link_code, "email": email, "code": second}),
+    )
+    .await;
+    assert_eq!(blocked, StatusCode::TOO_MANY_REQUESTS);
+
+    secs.store(start + 14 * 60, Ordering::SeqCst);
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(recorder.delivery_count(email), 2);
+    let other = "other@example.test";
+    assert_eq!(
+        request_email_code(app, other).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let other_code = recorder.code_for(other).unwrap();
+    assert_eq!(
+        verify_email_code(app, other, &other_code).await.0,
+        StatusCode::OK
+    );
+
+    secs.store(start + 15 * 60, Ordering::SeqCst);
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(recorder.delivery_count(email), 3);
+    let third = recorder.code_for(email).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            verify_email_code(app, email, mistyped_code(&third)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        verify_email_code(app, email, &third).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn email_otp_responses_match_for_new_and_returning_addresses() {
+    let recorder = Arc::new(RecordingSender::default());
+    let (clock, secs) = adjustable_clock(1_700_000_000);
+    let srv = test_server_email(true, clock, recorder.clone());
+    let app = &srv.app;
+    let returning = "returning@example.test";
+    let new = "new@example.test";
+    sign_in_email(app, &recorder, returning).await;
+    secs.fetch_add(30, Ordering::SeqCst);
+
+    let returned = request_email_code(app, returning).await;
+    assert_eq!(returned.0, StatusCode::NO_CONTENT);
+    assert_eq!(returned, request_email_code(app, new).await);
+    let returning_mistype = recorder.code_for(returning).unwrap();
+    let new_mistype = recorder.code_for(new).unwrap();
+    let returned = verify_email_code(app, returning, mistyped_code(&returning_mistype)).await;
+    assert_eq!(returned.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        returned,
+        verify_email_code(app, new, mistyped_code(&new_mistype)).await
+    );
+}
+
 #[tokio::test]
 async fn email_otp_request_then_verify_mints_a_working_session() {
     let recorder = Arc::new(RecordingSender::default());
@@ -2423,7 +2804,8 @@ async fn email_otp_request_then_verify_mints_a_working_session() {
 #[tokio::test]
 async fn account_link_attaches_email_without_creating_a_second_account() {
     let recorder = Arc::new(RecordingSender::default());
-    let srv = test_server_email(true, fixed_clock(1_700_000_000), recorder.clone());
+    let (clock, secs) = adjustable_clock(1_700_000_000);
+    let srv = test_server_email(true, clock, recorder.clone());
 
     json_request(
         &srv.app,
@@ -2480,6 +2862,7 @@ async fn account_link_attaches_email_without_creating_a_second_account() {
     assert_eq!(linked["account_id"], json!(owner_id));
 
     // The attached identity signs into the original account thereafter.
+    secs.fetch_add(30, Ordering::SeqCst);
     json_request(
         &srv.app,
         "POST",
@@ -2659,23 +3042,18 @@ async fn email_otp_rejects_malformed_address() {
 /// Drives the email-OTP request+verify flow to a minted session, so a test can
 /// then inspect the recorder for the operator signup notification.
 async fn sign_in_email(app: &axum::Router, recorder: &RecordingSender, email: &str) {
-    json_request(
-        app,
-        "POST",
-        "/v1/auth/email/request",
-        None,
-        json!({ "email": email }),
-    )
-    .await;
+    let deliveries = recorder.delivery_count(email);
+    assert_eq!(
+        request_email_code(app, email).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        recorder.delivery_count(email),
+        deliveries + 1,
+        "request should deliver a fresh code for {email}"
+    );
     let code = recorder.code_for(email).expect("code recorded");
-    let (status, _) = json_request(
-        app,
-        "POST",
-        "/v1/auth/email/verify",
-        None,
-        json!({ "email": email, "code": code }),
-    )
-    .await;
+    let (status, _) = verify_email_code(app, email, &code).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -2688,7 +3066,8 @@ async fn sign_in_email(app: &axum::Router, recorder: &RecordingSender, email: &s
 #[tokio::test]
 async fn signup_notification_fires_once_per_new_account() {
     let recorder = Arc::new(RecordingSender::default());
-    let srv = test_server_email(true, fixed_clock(1_700_000_000), recorder.clone());
+    let (clock, secs) = adjustable_clock(1_700_000_000);
+    let srv = test_server_email(true, clock, recorder.clone());
 
     // First sign-in for this address creates the account → one notification,
     // carrying the new account's email to the configured operator.
@@ -2698,7 +3077,8 @@ async fn signup_notification_fires_once_per_new_account() {
         vec![("ops@drome.test".to_owned(), Some("new@user.com".to_owned()))],
     );
 
-    // Same address again is a returning login, not a new account — no notify.
+    // Once the resend wait ends, a returning sign-in sends no notification.
+    secs.fetch_add(30, Ordering::SeqCst);
     sign_in_email(&srv.app, &recorder, "new@user.com").await;
     assert_eq!(recorder.signups().len(), 1, "re-auth must not notify again");
 

@@ -10,18 +10,15 @@ commit. Product scope: plan.md "Phase 2" + "Server infrastructure (IaC)" + "GitO
 ```
 server/          Rust crate `drome-server` (Axum) — accounts, sync, groups
 infra/           OpenTofu root module (authored now, applied at deploy milestone)
-deploy/          compose.yml, Caddyfile, litestream.yml, .env.template, deploy.sh
-.github/workflows/server-ci.yml   test + amd64 image → GHCR (path-filtered)
+deploy/          compose.yml, litestream.yml, .env.template, deploy.sh, drome-deploy
+.github/workflows/server-ci.yml   server tests (path-filtered)
+.github/workflows/server-deploy.yml   amd64 image → GHCR → stephens.page
 .github/workflows/infra-ci.yml    tofu fmt/validate/plan on PR; apply behind environment approval
 ```
 
-Dev process (plan.md, decided): local loop = `cargo run -p drome-server` with a SQLite
-file beside it, iOS simulator pointed at `http://localhost:8080`; NO local Docker (Apple
-Silicon vs amd64 target); CI is the only image builder; Litestream is a production
-sidecar only; deploy dry-runs to the stephens.page droplet; the IaC droplet is the real
-target. (Historical note: `tofu` was originally CI-only under Santa, then locally
-allowlisted 2026-07-05; as of 2026-07-20 Jacob's Mac runs no Santa at all — tofu and
-providers run locally without ceremony. CI remains the apply path.)
+For local development, run `cargo run -p drome-server` with a SQLite file and point
+the iOS simulator at `http://localhost:8080`. CI builds the production container.
+Litestream runs as a production sidecar on stephens.page.
 
 ## Sync protocol (the heart — same event-sourcing spine as Phase 1)
 
@@ -123,6 +120,14 @@ projections never sync, they recompute.
   empty disables it). Fired AFTER the session is issued and the DB lock dropped, and any
   delivery error is logged not surfaced — so it can never delay or fail someone's sign-in.
   Delivery rides the same Resend sender as OTP codes; with `RESEND_API_KEY` unset it only logs.
+- **Email sign-in** uses six-digit, single-use codes valid for 10 minutes. A new code
+  can be sent after 30 seconds even if the previous code was used or invalidated sooner.
+  Five incorrect entries invalidate a code. Eight incorrect entries for the same
+  normalized address within a 15-minute window (starting with the first incorrect entry)
+  pause verification and delivery until the window ends. Email sign-in and account
+  linking share these limits. Requests for well-formed addresses use the same 204
+  response when a code is sent or when a limit suppresses delivery. Verification returns
+  429 during the email's pause. The limits apply equally to new and returning accounts.
 - Deleting an account (App Store requirement): `DELETE /v1/account` wipes account rows,
   events, memberships server-side. Local data untouched.
 - **Local dev auth (never production)**: real Apple identity tokens can't be minted
@@ -162,7 +167,10 @@ projections never sync, they recompute.
   greenlight a deploy or read green over a wedged/poisoned DB. JSON API, versioned under
   `/v1`. Rate limiting: a per-token bucket on authed routes PLUS a coarse per-IP bucket
   in front of the anonymous `/v1/auth/*` mint routes (they do real RSA/DB work with no
-  bearer token to key on); both bucket maps sweep idle entries past a TTL once large, so
+  bearer token to key on). The latter uses the socket peer unless it matches
+  `DROME_TRUSTED_PROXY_IP`, in which case it uses the final `X-Forwarded-For` address
+  added by Apache's `mod_proxy`. A missing or invalid final address falls back to the
+  peer. Both bucket maps sweep idle entries past a TTL once large, so
   they stay bounded under token rotation / IP churn. No analytics; logs are operational
   only (no event payloads in logs).
 - Endpoints v1: `POST /v1/auth/apple`, `POST /v1/auth/refresh`, `DELETE /v1/account`,
@@ -173,29 +181,21 @@ projections never sync, they recompute.
   one-active-challenge conflict, group visibility (member vs non-member), entitlement
   gate on/off. Same bar as the core: fmt, clippy -D warnings, all green in CI.
 
-## Infra & deploy (authored now, applied at the deploy milestone)
+## Infra & deploy
 
-Everything per plan.md "Server infrastructure (IaC)" and "GitOps" verbatim (droplet,
-volume, reserved IP, firewall-by-tag, monitor alerts, uptime check, R2 buckets, CF DNS
-zone, encrypted OpenTofu state in R2, push-based deploys, IMAGE_TAG=git SHA, rollback =
-re-run with earlier SHA, litestream restore-before-up guard). **All authored; nothing
-applied** — no cloud creds live in this repo.
+Production runs on stephens.page behind Apache. GitHub Actions publishes images
+tagged by commit SHA, and `drome-deploy` switches the host to the selected image.
+Deploying an earlier SHA rolls back the application image.
 
 ### The real files
 
-- **`infra/`** — one OpenTofu root module. `versions.tf` (OpenTofu ≥1.12; DO `~>2.93`,
-  Cloudflare `~>5.21`), `backend.tf` (S3 backend → R2 with `use_lockfile` + AES-GCM/PBKDF2
-  state encryption), `providers.tf`, `variables.tf` (every secret is a no-default var),
-  `project.tf`, `network.tf` (VPC, reserved IP, firewall-by-tag), `droplet.tf`,
-  `storage.tf` (data volume, `prevent_destroy`), `dns.tf` (CF zone + apex A + CAA + two R2
-  buckets + per-bucket scoped tokens), `monitoring.tf` (CPU/mem/disk alerts, `/healthz`
-  uptime check), `outputs.tf`, `templates/cloud-init.yaml.tftpl`. Verify locally with
-  `tofu fmt`; `tofu validate` runs in CI (Santa SIGKILLs the provider plugins on the Mac).
-  `infra/README.md` has the full bootstrap runbook + recreate drills.
-- **`deploy/`** — `compose.yml` (drome-server + Caddy + Litestream sidecar; named volumes
-  bind onto the mounted data volume), `Caddyfile` (auto-HTTPS for drome.day), `litestream.yml`
-  (SQLite → R2), `.env.template` (placeholders; note `DROME_DEV_AUTH` is NEVER set in
-  prod), `deploy.sh` (push deploy + the restore-before-up guard).
+- **`infra/`** — OpenTofu manages the Cloudflare zone and DNS records, the R2
+  buckets and scoped tokens, and the DigitalOcean uptime check. See the current
+  [infrastructure runbook](../infra/README.md) for local checks and recovery.
+- **`deploy/`** — `compose.yml` (drome-server + Litestream sidecar with a shared data
+  directory), `litestream.yml` (SQLite → R2), `.env.template` (placeholders), and
+  `deploy.sh` / `drome-deploy` (push deploy + the restore-before-up guard).
+  `DROME_DEV_AUTH` is never set in production.
 - **`server/Dockerfile`** — multi-stage: static musl `drome-server` binary → debian-slim
   runtime with a `/healthz` HEALTHCHECK. `.dockerignore` at the repo root (build context is
   the repo root; the server crate has a `../core` path dep).
@@ -205,7 +205,31 @@ applied** — no cloud creds live in this repo.
   amd64 image (tagged by git SHA), then SSH-deploy behind the `deploy` environment;
   `workflow_dispatch` inputs `rollback_sha` and `deploy_mode` (normal/fresh/restore).
 
-### Bootstrap checklist for Jacob (run once, at the deploy milestone)
+### Apache on stephens.page
+
+Apache terminates TLS for drome.day and forwards `/v1/*` and `/healthz` to
+the loopback-only published port `127.0.0.1:8095`. It serves the static site
+from `/srv/drome/web`. Keep Apache's `ProxyAddHeaders On` so `mod_proxy`
+adds the client address at the end of `X-Forwarded-For`.
+
+Set `DROME_TRUSTED_PROXY_IP` in `/srv/drome/.env` to the single source IP the
+server container sees on Apache connections. With the host's loopback-published
+port that is typically the Compose bridge gateway. From `/srv/drome`, inspect the
+gateway with `docker inspect --format '{{range .NetworkSettings.Networks}}{{println .Gateway}}{{end}}' "$(docker compose ps -q drome-server)"`
+and confirm it matches the source on a connection from Apache. Recheck the address if
+the Docker network changes. Keep the port published to host loopback and allow only
+trusted processes to reach it through the host gateway. Direct local development
+leaves `DROME_TRUSTED_PROXY_IP` unset and uses the socket peer for all requests.
+
+Stage the host configuration before merging the server update, since a push to
+`main` can automatically deploy the image. Set the confirmed peer in `.env`, copy the
+updated file to `/srv/drome/compose.yml`, and apply it with `docker compose up -d`.
+The SHA deploy script updates the image tag in `.env` and leaves host configuration in place.
+
+### Original IaC bootstrap checklist
+
+This checklist records the original dedicated-droplet plan. Follow the
+[current infrastructure runbook](../infra/README.md) for operations.
 
 1. **Hand-make the state store** (never managed by the stack it stores): create an R2
    bucket `drome-tofu-state`; create an R2 API token scoped to it; note its S3 **Access
@@ -225,7 +249,7 @@ applied** — no cloud creds live in this repo.
    boot with `ssh-keyscan <reserved-ip-or-drome.day>` and paste the line(s); pins the host so
    the piped GHCR token + R2 secret can't be MITM'd. If unset, the first deploy falls back to
    trust-on-first-use and warns),
-   `GHCR_PULL_TOKEN` (read:packages PAT), `ACME_EMAIL`, and the litestream R2 creds
+   `GHCR_PULL_TOKEN` (read:packages PAT), and the litestream R2 creds
    `LITESTREAM_R2_ENDPOINT` / `_BUCKET` / `_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` (from the
    tofu outputs). Variables: `DEPLOY_USER=deploy`, `DROME_DOMAIN=drome.day`,
    `DATA_DIR=/mnt/drome-data`, `BETA_ALL_ENTITLED=true`. Set repo variable `DEPLOY_ENABLED=true`.
@@ -235,12 +259,12 @@ applied** — no cloud creds live in this repo.
 
 **Nameserver-flip timing (plan.md):** do NOT create the free Cloudflare zone more than **28
 days** before flipping Porkbun's nameservers, or CF may release it. The **CAA** record
-(`issue "letsencrypt.org"`) must be live **before Caddy's first boot** — `.day` is
+(`issue "letsencrypt.org"`) must be live **before requesting the certificate** — `.day` is
 HSTS-preloaded so cert issuance is on the critical path; the apply creates it, so let the
 zone/records settle before the first deploy. Universal SSL adds partner-CA CAA records, so a
 strict LE-only lockdown is not available.
 
-## Sequencing
+## Original Phase 2 sequencing
 
 1. **Contracts + scaffold** (this doc, dirs, CI stubs).
 2. **Core sync module + server sync/auth skeleton** with the round-trip integration test
@@ -249,7 +273,7 @@ strict LE-only lockdown is not available.
    banner). Beta entitlement plumbed.
 4. **Groups** (server + iOS group screen + nudges v1).
 5. **Deploy milestone**: infra apply (Jacob bootstrap), first deploy to the IaC droplet,
-   Litestream verified, drome.day live behind Caddy.
+   Litestream verified, drome.day live with HTTPS.
 6. **End of phase**: RevenueCat plumbing (not enforced), Health import, reminders, pacing
    coach — each its own reviewed workflow.
 
