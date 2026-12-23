@@ -1,7 +1,7 @@
 package day.drome.app
 
 import android.app.Application
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import day.drome.core.Challenge
 import day.drome.core.ChallengeDraft
@@ -21,13 +21,19 @@ import day.drome.app.account.GroupSummary
 import day.drome.app.account.GroupsRepository
 import day.drome.app.account.GroupDetail
 import day.drome.app.account.LocalChallengeOwnerPreferences
+import day.drome.app.account.LocalChallengeOwnerStore
 import day.drome.app.account.PendingNudge
+import day.drome.app.account.SessionStore
 import day.drome.app.account.TokenVault
 import day.drome.core.SyncEngine
 import day.drome.app.reminders.ReminderScheduler
 import day.drome.app.widget.DromeWidget
 import androidx.glance.appwidget.updateAll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -88,23 +94,32 @@ interface DromeActions {
 }
 
 class AppViewModel internal constructor(
-    application: Application,
     private val core: DromeCoreClient,
     private val api: DromeApi,
-) : AndroidViewModel(application), DromeActions {
+    sessionStore: SessionStore,
+    challengeOwner: LocalChallengeOwnerStore,
+    private val onLocalDataChanged: suspend () -> Unit,
+) : ViewModel(), DromeActions {
     @JvmOverloads constructor(
         application: Application,
         core: DromeCoreClient = DromeCoreProvider.get(application),
     ) : this(application, core, DromeApi("https://drome.day"))
 
-    private val mutationQueue = Mutex()
-    private val account = AccountRepository(
-        api, TokenVault(application), LocalChallengeOwnerPreferences(application), core, mutationQueue,
+    internal constructor(application: Application, core: DromeCoreClient, api: DromeApi) : this(
+        core, api, TokenVault(application), LocalChallengeOwnerPreferences(application),
+        onLocalDataChanged = {
+            ReminderScheduler.reschedule(application)
+            DromeWidget().updateAll(application)
+        },
     )
+
+    private val mutationQueue = Mutex()
+    private val account = AccountRepository(api, sessionStore, challengeOwner, core, mutationQueue)
     private val groups = GroupsRepository(api, account)
     private val sync = SyncEngine(core, api, account)
     // Keep each sync in the session that selected its account context.
     private val accountSyncGate = Mutex()
+    private var accountActions = SupervisorJob(viewModelScope.coroutineContext[Job])
     private val _state = MutableStateFlow(AppUiState())
     val state = _state.asStateFlow()
     private val _events = MutableSharedFlow<AppEvent>(extraBufferCapacity = 8)
@@ -169,55 +184,59 @@ class AppViewModel internal constructor(
                 }
                 return@withLock
             }
-            mutationQueue.withLock {
-                _state.value = _state.value.copy(accountId = session.accountId, codeRequestedFor = null, error = null)
-            }
+            setAccount(session.accountId, replaceSession = true)
             sync.syncNow("account:${session.accountId}")
             refreshGroups()
             mutationQueue.withLock { reload() }
         }
     }
 
-    override fun issueAccountLinkCode() = viewModelScope.launch(errors) {
-        _state.value = _state.value.copy(accountLinkCode = account.issueLinkCode())
+    override fun issueAccountLinkCode() = accountAction {
+        val linkCode = account.issueLinkCode()
+        _state.value = _state.value.copy(accountLinkCode = linkCode)
     }
 
     override fun signOut() = viewModelScope.launch(errors) {
         accountSyncGate.withLock {
             mutationQueue.withLock {
                 account.signOut()
-                _state.value = _state.value.copy(accountId = null, groups = emptyList(), codeRequestedFor = null)
+                setAccount(null, replaceSession = true)
             }
         }
     }
 
-    override fun refreshGroups() = viewModelScope.launch(errors) {
-        if (account.current() == null) return@launch
-        _state.value = _state.value.copy(groups = groups.list(), nudges = groups.pendingNudges())
+    override fun refreshGroups() = accountAction {
+        val groupList = groups.list()
+        val nudges = groups.pendingNudges()
+        _state.value = _state.value.copy(groups = groupList, nudges = nudges)
     }
 
-    override fun createGroup(name: String, displayName: String) = viewModelScope.launch(errors) {
+    override fun createGroup(name: String, displayName: String) = accountAction {
         groups.create(name, displayName)
-        _state.value = _state.value.copy(groups = groups.list())
+        val groupList = groups.list()
+        _state.value = _state.value.copy(groups = groupList)
     }
 
-    override fun joinGroup(code: String, displayName: String) = viewModelScope.launch(errors) {
+    override fun joinGroup(code: String, displayName: String) = accountAction {
         groups.join(code, displayName)
-        _state.value = _state.value.copy(groups = groups.list())
+        val groupList = groups.list()
+        _state.value = _state.value.copy(groups = groupList)
     }
 
-    override fun openGroup(id: String) = viewModelScope.launch(errors) {
-        _state.value = _state.value.copy(selectedGroup = groups.detail(id))
+    override fun openGroup(id: String) = accountAction {
+        val group = groups.detail(id)
+        _state.value = _state.value.copy(selectedGroup = group)
     }
 
-    override fun nudge(groupId: String, memberHandle: String) = viewModelScope.launch(errors) {
+    override fun nudge(groupId: String, memberHandle: String) = accountAction {
         groups.nudge(groupId, memberHandle)
         _events.emit(AppEvent.Message("Supportive nudge sent."))
     }
 
-    override fun leaveGroup(id: String) = viewModelScope.launch(errors) {
+    override fun leaveGroup(id: String) = accountAction {
         groups.leave(id)
-        _state.value = _state.value.copy(groups = groups.list(), selectedGroup = null)
+        val groupList = groups.list()
+        _state.value = _state.value.copy(groups = groupList, selectedGroup = null)
     }
 
     override suspend fun exportJson(): String = mutationQueue.withLock { core.exportJson() }
@@ -235,15 +254,50 @@ class AppViewModel internal constructor(
         _events.emit(AppEvent.Message("Local data reset."))
     }
 
+    private fun accountAction(block: suspend () -> Unit) = viewModelScope.launch(accountActions + errors) {
+        if (_state.value.accountId == null) return@launch
+        try {
+            block()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            ensureActive()
+            val session = account.current()
+            ensureActive()
+            if (session == null) setAccount(null) else throw error
+        }
+    }
+
+    private fun setAccount(accountId: Long?, replaceSession: Boolean = false) {
+        val current = _state.value
+        val accountChanged = current.accountId != accountId
+        if (!replaceSession && !accountChanged) return
+        // A new sign-in can replace a session even when the account ID stays the same.
+        accountActions.cancel()
+        accountActions = SupervisorJob(viewModelScope.coroutineContext[Job])
+        val screenState = if (accountChanged) {
+            current.copy(
+                groups = emptyList(),
+                accountLinkCode = null,
+                selectedGroup = null,
+                nudges = emptyList(),
+            )
+        } else current
+        _state.value = screenState.copy(accountId = accountId, codeRequestedFor = null, error = null)
+    }
+
     private fun mutate(block: suspend () -> Unit) = viewModelScope.launch(errors) {
         mutationQueue.withLock {
             block()
             reload()
         }
-        ReminderScheduler.reschedule(getApplication())
-        DromeWidget().updateAll(getApplication())
+        onLocalDataChanged()
         accountSyncGate.withLock {
-            account.current()?.let { session -> runCatching { sync.syncNow("account:${session.accountId}") } }
+            val accountId = account.current()?.let { session ->
+                runCatching { sync.syncNow("account:${session.accountId}") }
+                account.current()?.accountId
+            }
+            setAccount(accountId)
         }
     }
 
@@ -254,30 +308,25 @@ class AppViewModel internal constructor(
     }
 
     private suspend fun reload() {
-        val session = account.current()
-        val existing = _state.value
         _state.value = _state.value.copy(loading = true, error = null)
         val challenge = core.activeChallenge()
-        _state.value = if (challenge == null) {
-            AppUiState(loading = false, accountId = session?.accountId, codeRequestedFor = existing.codeRequestedFor, groups = existing.groups, accountLinkCode = existing.accountLinkCode, selectedGroup = existing.selectedGroup, nudges = existing.nudges)
-        } else {
-            AppUiState(
-                loading = false,
-                challenge = challenge,
-                today = core.today(),
-                summary = core.summary(),
-                presets = core.containerPresets(),
-                history = core.calendar(
-                    challenge.startDate,
-                    java.time.LocalDate.parse(challenge.startDate).plusDays(challenge.lengthDays.toLong() - 1).toString(),
-                ),
-                accountId = session?.accountId,
-                codeRequestedFor = existing.codeRequestedFor,
-                groups = existing.groups,
-                accountLinkCode = existing.accountLinkCode,
-                selectedGroup = existing.selectedGroup,
-                nudges = existing.nudges,
+        val today = challenge?.let { core.today() }
+        val summary = challenge?.let { core.summary() }
+        val presets = challenge?.let { core.containerPresets() }.orEmpty()
+        val history = challenge?.let {
+            core.calendar(
+                it.startDate,
+                java.time.LocalDate.parse(it.startDate).plusDays(it.lengthDays.toLong() - 1).toString(),
             )
-        }
+        }.orEmpty()
+        setAccount(account.current()?.accountId)
+        _state.value = _state.value.copy(
+            loading = false,
+            challenge = challenge,
+            today = today,
+            summary = summary,
+            presets = presets,
+            history = history,
+        )
     }
 }

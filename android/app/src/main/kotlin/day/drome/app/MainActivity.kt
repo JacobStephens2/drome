@@ -8,11 +8,15 @@ import androidx.activity.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import day.drome.app.ui.DromeApp
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private val model by viewModels<AppViewModel>()
+    private val model by viewModels<AppViewModel> {
+        viewModelFactory { initializer { AppViewModel(application) } }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

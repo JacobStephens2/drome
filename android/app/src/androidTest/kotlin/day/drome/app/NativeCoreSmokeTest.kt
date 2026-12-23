@@ -23,7 +23,7 @@ import java.nio.file.Files
 
 @RunWith(AndroidJUnit4::class)
 class NativeCoreSmokeTest {
-    @Test fun mainActivityLaunchesWithDefaultViewModelFactory() {
+    @Test fun mainActivityLaunches() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             assertEquals(Lifecycle.State.RESUMED, scenario.state)
         }
