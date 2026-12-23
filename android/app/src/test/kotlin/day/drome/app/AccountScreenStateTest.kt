@@ -89,6 +89,24 @@ class AccountScreenStateTest {
         }
     }
 
+    @Test fun boardSummaryUsesTheSameHistoryAfterTheStartDateChanges() {
+        val core = MockDromeCore()
+        withModel(core = core) { model ->
+            val demo = model.state.first { !it.loading }
+            assertEquals(12u, demo.summary?.daysCompleteCount)
+            assertEquals(0u, demo.summary?.currentRun)
+
+            core.setStartDate("2026-07-04")
+            model.refresh().join()
+
+            val updated = model.state.value
+            assertEquals("2026-07-04", updated.history.first().date)
+            assertEquals(0, updated.history.count { it.coreComplete })
+            assertEquals(0u, updated.summary?.daysCompleteCount)
+            assertEquals(0u, updated.summary?.currentRun)
+        }
+    }
+
     @Test fun signOutClearsAccountScreenState() = withModel { model ->
         model.showFirstAccount()
 

@@ -1166,7 +1166,8 @@ impl DromeStore {
         let loaded = load(&conn)?;
         let date = loaded.projection.attribute(now, None)?;
         let extras = load_extra_defs(&conn, &loaded.challenge.id)?;
-        build_today(&loaded.challenge, &loaded.projection, extras, date, now)
+        let (today, _) = build_today(&loaded.challenge, &loaded.projection, extras, date, now)?;
+        Ok(today)
     }
 
     pub fn summary(&self, now: LocalInstant) -> Result<ChallengeSummary, DromeError> {
@@ -1214,27 +1215,11 @@ impl DromeStore {
         let projection = Projection::build(&challenge, &events)?;
         challenge.day_cutoff_minutes = projection.current_day_cutoff_minutes();
         let date = projection.attribute(now, None)?;
-        let today = build_today(&challenge, &projection, extras, date, now)?;
+        let (today, extra_undo_dates) = build_today(&challenge, &projection, extras, date, now)?;
         let summary = build_summary(&challenge, &projection, date)?;
         let previous_day = date
             .pred_opt()
             .map(|previous| projection.day_state(previous));
-        let mut extra_undo_dates = HashMap::new();
-        for extra in &today.week_extras {
-            if let Some(done_on) = &extra.done_on_date {
-                let completed_date = done_on
-                    .parse::<NaiveDate>()
-                    .map_err(|_| DromeError::InvalidDate(done_on.clone()))?;
-                if projection
-                    .day_state(completed_date)
-                    .revocable
-                    .extra_ids
-                    .contains(&extra.extra_id)
-                {
-                    extra_undo_dates.insert(extra.extra_id.clone(), done_on.clone());
-                }
-            }
-        }
         let history = if include_history {
             let from = projection.start_date();
             let to = projection.date_at_index(i64::from(challenge.length_days))?;
@@ -1765,7 +1750,7 @@ fn build_today(
     extras: Vec<ExtraDef>,
     date: NaiveDate,
     now: LocalInstant,
-) -> Result<TodayState, DromeError> {
+) -> Result<(TodayState, HashMap<String, String>), DromeError> {
     let day = proj.day_state(date);
     let week_idx = time::week_index(day.day_index);
     let minutes = time::minutes_into_day(now, date)?;
@@ -1778,15 +1763,19 @@ fn build_today(
     );
 
     let mut week_extras = Vec::new();
+    let mut extra_undo_dates = HashMap::new();
     for extra in extras.into_iter().filter(|extra| extra.enabled) {
-        let done_on_date = match extra.cadence {
-            Cadence::Weekly => proj
-                .week_extra_done_on(&extra.id, week_idx)?
-                .map(time::format_date),
-            Cadence::Daily => proj
-                .extra_done_on(&extra.id, date)
-                .then(|| day.date.clone()),
+        let done_on = match extra.cadence {
+            Cadence::Weekly => proj.week_extra_done_on(&extra.id, week_idx)?,
+            Cadence::Daily => proj.extra_done_on(&extra.id, date).then_some(date),
         };
+        let done_on_date = done_on.map(|completed_date| {
+            let formatted = time::format_date(completed_date);
+            if proj.extra_revocable_on(&extra.id, completed_date) {
+                extra_undo_dates.insert(extra.id.clone(), formatted.clone());
+            }
+            formatted
+        });
         week_extras.push(WeekExtraState {
             extra_id: extra.id,
             name: extra.name,
@@ -1797,14 +1786,15 @@ fn build_today(
         });
     }
 
-    Ok(TodayState {
+    let today = TodayState {
         date: day.date.clone(),
         day_index: clamp_index(day.day_index, challenge.length_days),
         out_of_range: !day.in_range,
         day,
         water,
         week_extras,
-    })
+    };
+    Ok((today, extra_undo_dates))
 }
 
 fn build_summary(

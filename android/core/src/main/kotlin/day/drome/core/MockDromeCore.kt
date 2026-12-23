@@ -74,33 +74,38 @@ class MockDromeCore : DromeCoreClient {
 
     override suspend fun dayBoardSnapshot(includeHistory: Boolean): DayBoardSnapshot? {
         val active = challenge ?: return null
-        val start = LocalDate.parse(active.startDate)
+        val today = projectToday(active)
+        val history = challengeHistory(active)
         return DayBoardSnapshot(
             challenge = active,
-            today = today(),
-            summary = summary(),
+            today = today,
+            summary = projectSummary(active, today, history),
             presets = containerPresets(),
-            previousDay = dayState(fixtureToday.minusDays(1).toString()),
+            previousDay = projectDay(fixtureToday.minusDays(1), active),
             extraUndoDates = emptyMap(),
-            history = if (includeHistory) {
-                calendar(active.startDate, start.plusDays(active.lengthDays.toLong() - 1).toString())
-            } else null,
+            history = if (includeHistory) history else null,
         )
     }
 
-    override suspend fun today(): TodayState {
-        val active = checkNotNull(challenge)
-        val today = dayState(fixtureToday.toString())
+    override suspend fun today() = projectToday(checkNotNull(challenge))
+
+    private fun projectToday(active: Challenge): TodayState {
+        val today = projectDay(fixtureToday, active)
         val index = today.dayIndex.coerceIn(1, active.lengthDays.toLong()).toUInt()
-        return TodayState(today.date, index, !today.inRange, today, waterState(), emptyList())
+        return TodayState(today.date, index, !today.inRange, today, projectWater(today), emptyList())
     }
 
     override suspend fun summary(): ChallengeSummary {
         val active = checkNotNull(challenge)
-        val today = today()
+        return projectSummary(active, projectToday(active), challengeHistory(active))
+    }
+
+    private fun projectSummary(active: Challenge, today: TodayState, history: List<DayBrief>): ChallengeSummary {
+        val elapsed = history.takeWhile { it.date <= today.date }
+        val runEnd = if (elapsed.lastOrNull()?.coreComplete == false) elapsed.dropLast(1) else elapsed
         return ChallengeSummary(
-            daysCompleteCount = if (demoHistory) 12u else 0u,
-            currentRun = if (demoHistory) 12u else 0u,
+            daysCompleteCount = history.count { it.coreComplete }.toUInt(),
+            currentRun = runEnd.asReversed().takeWhile { it.coreComplete }.size.toUInt(),
             todayDayIndex = today.dayIndex,
             todayOutOfRange = today.outOfRange,
             todayRawDayIndex = today.day.dayIndex,
@@ -114,15 +119,15 @@ class MockDromeCore : DromeCoreClient {
         )
     }
 
-    override suspend fun dayState(date: String): DayState {
-        val active = checkNotNull(challenge)
-        val calendarDate = LocalDate.parse(date)
-        val blank = unloggedDay(calendarDate, active)
-        if (calendarDate == fixtureToday) {
+    override suspend fun dayState(date: String) = projectDay(LocalDate.parse(date), checkNotNull(challenge))
+
+    private fun projectDay(date: LocalDate, active: Challenge): DayState {
+        val blank = unloggedDay(date, active)
+        if (date == fixtureToday) {
             return day.copy(dayIndex = blank.dayIndex, inRange = blank.inRange)
         }
-        val wasLived = demoHistory && calendarDate >= LocalDate.parse(demoChallenge.startDate) && calendarDate < fixtureToday
-        val complete = wasLived && calendarDate < fixtureToday.minusDays(1)
+        val wasLived = demoHistory && date >= LocalDate.parse(demoChallenge.startDate) && date < fixtureToday
+        val complete = wasLived && date < fixtureToday.minusDays(1)
         return blank.copy(
             isClosed = wasLived,
             waterDone = wasLived,
@@ -136,11 +141,18 @@ class MockDromeCore : DromeCoreClient {
         )
     }
 
-    override suspend fun calendar(fromDate: String, toDate: String): List<DayBrief> {
-        val from = LocalDate.parse(fromDate)
-        val span = DAYS.between(from, LocalDate.parse(toDate))
+    override suspend fun calendar(fromDate: String, toDate: String) =
+        projectCalendar(checkNotNull(challenge), LocalDate.parse(fromDate), LocalDate.parse(toDate))
+
+    private fun challengeHistory(active: Challenge): List<DayBrief> {
+        val start = LocalDate.parse(active.startDate)
+        return projectCalendar(active, start, start.plusDays(active.lengthDays.toLong() - 1))
+    }
+
+    private fun projectCalendar(active: Challenge, from: LocalDate, to: LocalDate): List<DayBrief> {
+        val span = DAYS.between(from, to)
         return (0..span).map { offset ->
-            val projected = dayState(from.plusDays(offset).toString())
+            val projected = projectDay(from.plusDays(offset), active)
             DayBrief(projected.date, projected.dayIndex, projected.inRange, projected.coreComplete, projected.isBackfilled, projected.isClosed)
         }
     }
@@ -156,7 +168,10 @@ class MockDromeCore : DromeCoreClient {
             coreComplete = false,
         )
     }
-    override suspend fun waterState() = WaterState(day.waterMl, day.waterGoalMl, (day.waterGoalMl - day.waterMl).coerceAtLeast(0), 1_800, true, false, false)
+    override suspend fun waterState() = projectWater(day)
+
+    private fun projectWater(day: DayState) =
+        WaterState(day.waterMl, day.waterGoalMl, (day.waterGoalMl - day.waterMl).coerceAtLeast(0), 1_800, true, false, false)
     override suspend fun waterLog(date: String) = emptyList<WaterLogEntry>()
 
     override suspend fun logWater(ml: Long, effectiveDate: String?) = result(day.copy(waterMl = day.waterMl + ml).also { day = it })

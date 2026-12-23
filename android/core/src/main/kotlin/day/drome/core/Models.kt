@@ -8,7 +8,6 @@ typealias Challenge = day.drome.core.generated.Challenge
 typealias ChallengeSummary = day.drome.core.generated.ChallengeSummary
 typealias ChugCheck = day.drome.core.generated.ChugCheck
 typealias ContainerPreset = day.drome.core.generated.ContainerPreset
-typealias DayBoardSnapshot = day.drome.core.generated.DayBoardSnapshot
 typealias DayBrief = day.drome.core.generated.DayBrief
 typealias DayState = day.drome.core.generated.DayState
 typealias DromeException = day.drome.core.generated.DromeException
@@ -33,6 +32,16 @@ object CoreTasks {
     val Reading: RevocableTask = day.drome.core.generated.RevocableTask.Reading
     fun extra(id: String): RevocableTask = day.drome.core.generated.RevocableTask.Extra(id)
 }
+
+data class DayBoardSnapshot(
+    val challenge: Challenge,
+    val today: TodayState,
+    val summary: ChallengeSummary,
+    val presets: List<ContainerPreset>,
+    val previousDay: DayState?,
+    val extraUndoDates: Map<String, String>,
+    val history: List<DayBrief>?,
+)
 
 data class ChallengeDraft(
     val startDate: String? = null,
