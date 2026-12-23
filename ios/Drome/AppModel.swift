@@ -76,11 +76,12 @@ final class AppModel {
 
     // MARK: - Cached projections
 
-    private(set) var challenge: Challenge?
-    private(set) var todayState: TodayState?
-    private(set) var summary: ChallengeSummary?
-    private(set) var waterState: WaterState?
-    private(set) var presets: [ContainerPreset] = []
+    private var dayBoard: DayBoardSnapshot?
+    var challenge: Challenge? { dayBoard?.challenge }
+    var todayState: TodayState? { dayBoard?.today }
+    var summary: ChallengeSummary? { dayBoard?.summary }
+    var waterState: WaterState? { dayBoard?.today.water }
+    var presets: [ContainerPreset] { dayBoard?.presets ?? [] }
 
     /// Set once when a log flips a day to fully complete; the UI presents
     /// CompletionMomentView and clears this afterwards.
@@ -98,7 +99,7 @@ final class AppModel {
     /// Yesterday's projection (today − 1), refreshed alongside today. Drives
     /// the "log for yesterday" affordance: per the contract, yesterday stays
     /// editable until it's closed.
-    private(set) var yesterdayState: DayState?
+    var yesterdayState: DayState? { dayBoard?.previousDay }
 
     /// Most recent user-visible error, if any. Set on every failed intent and
     /// surfaced as an alert at the RootView level; cleared ONLY by explicit
@@ -695,7 +696,7 @@ final class AppModel {
     /// exactly when `revokeTask(.extra(id:), date:)` would succeed there —
     /// extras satisfied only by a backfill flag never appear. Refreshed with
     /// the other projections.
-    private(set) var weekExtraRevocableDates: [String: DayDate] = [:]
+    var weekExtraRevocableDates: [String: DayDate] { dayBoard?.extraUndoDates ?? [:] }
 
     /// The core's per-log water cap; retroactive "met goal" adds are chunked
     /// to stay under it, and WaterView clamps its drag-pour preview to it
@@ -706,25 +707,11 @@ final class AppModel {
 
     func refresh() {
         do {
-            guard let board = try client.dayBoardSnapshot() else {
-                challenge = nil
-                todayState = nil
-                summary = nil
-                waterState = nil
-                presets = []
-                yesterdayState = nil
+            dayBoard = try client.dayBoardSnapshot()
+            if dayBoard == nil {
                 lastWaterEventUuid = nil
-                weekExtraRevocableDates = [:]
                 lastErrorMessage = nil
-                return
             }
-            challenge = board.challenge
-            todayState = board.today
-            summary = board.summary
-            waterState = board.today.water
-            presets = board.presets
-            yesterdayState = board.previousDay
-            weekExtraRevocableDates = board.extraUndoDates
         } catch {
             lastErrorMessage = "\(error)"
         }

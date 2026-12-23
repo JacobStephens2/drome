@@ -263,7 +263,9 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
         let total = day.waterTotalMl
         let remaining = max(0, goalMl - total)
 
-        let minutesNow = calendar.component(.hour, from: now) * 60 + calendar.component(.minute, from: now)
+        let calendarDay = dayIndex(of: dayFormatter.string(from: now))
+        let minutesNow = (calendarDay - day.dayIndex) * 1_440
+            + calendar.component(.hour, from: now) * 60 + calendar.component(.minute, from: now)
         let windowStart = challenge.wakingStartMinutes
         let windowEnd = challenge.wakingEndMinutes
         let fraction = windowEnd > windowStart
@@ -642,11 +644,11 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
 
     func today() throws -> TodayState {
         lock.lock(); defer { lock.unlock() }
-        return computeToday(now: Date())
+        let now = Date()
+        return computeToday(date: currentDate(now), now: now)
     }
 
-    private func computeToday(now: Date) -> TodayState {
-        let date = currentDate(now)
+    private func computeToday(date: DayDate, now: Date) -> TodayState {
         let day = computeDayState(date: date)
         return TodayState(
             date: date,
@@ -667,7 +669,9 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard challenge.active else { return nil }
 
-        let today = computeToday(now: Date())
+        let now = Date()
+        let date = attributedDate(effectiveDate: nil, now: now)
+        let today = computeToday(date: date, now: now)
         let previousDay = computeDayState(date: shift(today.date, by: -1))
         var extraUndoDates: [String: DayDate] = [:]
         for extra in today.weekExtras {

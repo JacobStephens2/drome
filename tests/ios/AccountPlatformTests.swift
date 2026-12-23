@@ -13,6 +13,8 @@ private enum AccountPlatformTests {
         print("PASS failed Keychain deletion cannot restore the signed-out session")
         try refreshesDayBoardAndClearsItAfterReset()
         print("PASS populated day board refresh and empty reset")
+        try refreshesDayBoardAfterClosing()
+        print("PASS day board advances after closing the day")
     }
 
     static func ignoresOldAppleCallbacks() {
@@ -98,6 +100,23 @@ private enum AccountPlatformTests {
         precondition(model.waterState == nil && model.yesterdayState == nil && model.presets.isEmpty)
         precondition(model.weekExtraRevocableDates.isEmpty && model.lastWaterEventUuid == nil)
         precondition(model.lastErrorMessage == nil)
+    }
+
+    static func refreshesDayBoardAfterClosing() throws {
+        let core = MockDromeCore()
+        let model = AppModel(core: core)
+        model.refresh()
+        guard let oldToday = model.todayState else {
+            preconditionFailure("the demo fixture should populate the day board")
+        }
+
+        model.closeDay()
+        let pour = try core.logWater(ml: 125)
+        model.noteExternalLog(pour)
+        precondition(model.todayState?.date == pour.dayState.date)
+        precondition(model.waterState?.totalMl == 125 && model.waterState?.paceTargetMl == 0)
+        precondition(model.summary?.todayRawDayIndex == oldToday.dayIndex + 1)
+        precondition(model.yesterdayState?.date == oldToday.date && model.yesterdayState?.isClosed == true)
     }
 
     private static func makeSession(store: KeychainSessionStore) -> AccountSession {
