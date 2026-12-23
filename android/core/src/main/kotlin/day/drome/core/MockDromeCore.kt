@@ -129,6 +129,7 @@ class MockDromeCore : DromeCoreClient {
         val wasLived = demoHistory && date >= LocalDate.parse(demoChallenge.startDate) && date < fixtureToday
         val complete = wasLived && date < fixtureToday.minusDays(1)
         return blank.copy(
+            isBackfilled = wasLived,
             isClosed = wasLived,
             waterDone = wasLived,
             outdoorWorkoutDone = wasLived,

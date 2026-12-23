@@ -15,6 +15,8 @@ private enum AccountPlatformTests {
         print("PASS populated day board refresh and empty reset")
         try refreshesDayBoardAfterClosing()
         print("PASS day board advances after closing the day")
+        try clampsDayBoardDisplayIndexAfterFinishingChallenge()
+        print("PASS day board clamps the display index after the final day")
     }
 
     static func ignoresOldAppleCallbacks() {
@@ -117,6 +119,28 @@ private enum AccountPlatformTests {
         precondition(model.waterState?.totalMl == 125 && model.waterState?.paceTargetMl == 0)
         precondition(model.summary?.todayRawDayIndex == oldToday.dayIndex + 1)
         precondition(model.yesterdayState?.date == oldToday.date && model.yesterdayState?.isClosed == true)
+
+        let focusedToday = try core.today()
+        let focusedWater = try core.waterState()
+        let focusedSummary = try core.summary()
+        precondition(focusedToday.date == model.todayState?.date, "History should anchor to the board's day")
+        precondition(focusedWater == model.waterState, "Both reads should show the same water state")
+        precondition(focusedSummary.todayRawDayIndex == model.summary?.todayRawDayIndex,
+                     "Both reads should identify the same challenge day")
+    }
+
+    static func clampsDayBoardDisplayIndexAfterFinishingChallenge() throws {
+        let core = MockDromeCore()
+        let today = try core.today().date
+        try core.resetAllData()
+        try core.createChallenge(NewChallenge(startDate: today, lengthDays: 1))
+        try core.closeDay(date: today)
+        guard let board = try core.dayBoardSnapshot() else {
+            preconditionFailure("the finished challenge should still have a day board")
+        }
+        precondition(board.today.day.outOfRange && board.today.day.dayIndex == 2)
+        precondition(board.today.dayIndex == 1 && board.summary.todayDayIndex == 1,
+                     "Display indices should stop at the final challenge day")
     }
 
     private static func makeSession(store: KeychainSessionStore) -> AccountSession {

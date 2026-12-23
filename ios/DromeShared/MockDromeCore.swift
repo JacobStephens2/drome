@@ -645,14 +645,14 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
     func today() throws -> TodayState {
         lock.lock(); defer { lock.unlock() }
         let now = Date()
-        return computeToday(date: currentDate(now), now: now)
+        return computeToday(date: attributedDate(effectiveDate: nil, now: now), now: now)
     }
 
     private func computeToday(date: DayDate, now: Date) -> TodayState {
         let day = computeDayState(date: date)
         return TodayState(
             date: date,
-            dayIndex: day.dayIndex,
+            dayIndex: min(max(day.dayIndex, 1), challenge.lengthDays),
             weekIndex: (day.dayIndex - 1) / 7 + 1,
             day: day,
             water: computeWaterState(day: day, now: now),
@@ -662,7 +662,8 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
 
     func summary() throws -> ChallengeSummary {
         lock.lock(); defer { lock.unlock() }
-        return computeSummary(for: dayIndex(of: currentDate(Date())))
+        let date = attributedDate(effectiveDate: nil, now: Date())
+        return computeSummary(for: dayIndex(of: date))
     }
 
     func dayBoardSnapshot() throws -> DayBoardSnapshot? {
@@ -714,7 +715,7 @@ final class MockDromeCore: DromeCoreClient, @unchecked Sendable {
     func waterState() throws -> WaterState {
         lock.lock(); defer { lock.unlock() }
         let now = Date()
-        let day = computeDayState(date: currentDate(now))
+        let day = computeDayState(date: attributedDate(effectiveDate: nil, now: now))
         return computeWaterState(day: day, now: now)
     }
 

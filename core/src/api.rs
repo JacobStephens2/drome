@@ -1244,14 +1244,7 @@ impl DromeStore {
         let loaded = load(&conn)?;
         let date = loaded.projection.attribute(now, None)?;
         let day = loaded.projection.day_state(date);
-        let minutes = time::minutes_into_day(now, date)?;
-        Ok(water::compute_water_state(
-            day.water_ml,
-            day.water_goal_ml,
-            minutes,
-            loaded.challenge.waking_start_minutes,
-            loaded.challenge.waking_end_minutes,
-        ))
+        build_water_state(&loaded.challenge, &day, date, now)
     }
 
     pub fn check_chug(&self, now: LocalInstant, add_ml: i64) -> Result<ChugCheck, DromeError> {
@@ -1753,14 +1746,7 @@ fn build_today(
 ) -> Result<(TodayState, HashMap<String, String>), DromeError> {
     let day = proj.day_state(date);
     let week_idx = time::week_index(day.day_index);
-    let minutes = time::minutes_into_day(now, date)?;
-    let water = water::compute_water_state(
-        day.water_ml,
-        day.water_goal_ml,
-        minutes,
-        challenge.waking_start_minutes,
-        challenge.waking_end_minutes,
-    );
+    let water = build_water_state(challenge, &day, date, now)?;
 
     let mut week_extras = Vec::new();
     let mut extra_undo_dates = HashMap::new();
@@ -1795,6 +1781,22 @@ fn build_today(
         week_extras,
     };
     Ok((today, extra_undo_dates))
+}
+
+fn build_water_state(
+    challenge: &Challenge,
+    day: &DayState,
+    date: NaiveDate,
+    now: LocalInstant,
+) -> Result<WaterState, DromeError> {
+    let minutes = time::minutes_into_day(now, date)?;
+    Ok(water::compute_water_state(
+        day.water_ml,
+        day.water_goal_ml,
+        minutes,
+        challenge.waking_start_minutes,
+        challenge.waking_end_minutes,
+    ))
 }
 
 fn build_summary(
