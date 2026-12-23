@@ -261,7 +261,7 @@ CI (Linux) remains the **canonical** Android builder regardless — releases and
   opt-in, mirroring the Phase 2 Apple Health scope.
 - **App Links for group invites:** when invite links (`drome.day/j/<code>`) ship,
   Android link verification needs `assetlinks.json` served from
-  `drome.day/.well-known/` — a small server/Caddy task, planned alongside the iOS
+  `drome.day/.well-known/` — a small server/Apache task, planned alongside the iOS
   universal-links AASA work. In-app code entry (the Phase 2 baseline) needs none of
   this.
 

@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS entitlement (
 -- Pending email six-digit OTP codes (docs/PHASE2.md \"Auth\"). ONE row per
 -- email (a new request replaces the prior code), the code stored ONLY as a
 -- SHA-256 hash. `attempts` caps guessing; `expires_at_epoch` bounds the window;
--- `created_at_epoch` drives the resend cooldown. The row is deleted on success,
+-- `created_at_epoch` identifies the generation for delivery cleanup. The row is deleted on success,
 -- expiry, or attempt exhaustion — it never becomes an account by itself.
 CREATE TABLE IF NOT EXISTS email_code (
     email TEXT PRIMARY KEY,
@@ -135,6 +135,18 @@ CREATE TABLE IF NOT EXISTS email_code (
     attempts INTEGER NOT NULL DEFAULT 0,
     created_at_epoch INTEGER NOT NULL
 );
+
+-- Limits outlive the pending code. Both deadlines are independent so a resend
+-- changes only the cooldown, and an incorrect code changes only the budget.
+CREATE TABLE IF NOT EXISTS email_code_limit (
+    email TEXT PRIMARY KEY,
+    resend_after_epoch INTEGER NOT NULL DEFAULT 0,
+    window_ends_at_epoch INTEGER NOT NULL DEFAULT 0,
+    failed_attempts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_code_limit_expiry
+    ON email_code_limit (MAX(resend_after_epoch, window_ends_at_epoch));
 
 -- Provider-qualified identities allow attach-first cross-platform linking
 -- without moving or merging any challenge data. `account.apple_sub` remains

@@ -3,6 +3,7 @@
 //! validation come from `drome-core` (path dependency).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -64,6 +65,8 @@ pub struct AppState {
     /// jacob@stephens.page (env `DROME_SIGNUP_NOTIFY_TO`, empty = off).
     signup_notify_to: Option<String>,
     pub beta_all_entitled: bool,
+    /// Direct socket peer allowed to supply the Apache client address.
+    trusted_proxy_ip: Option<IpAddr>,
     /// Local-dev auth affordance (`POST /v1/auth/dev`). OFF by default so a
     /// default (production) configuration can never mint synthetic sessions;
     /// `main` only flips it on when `DROME_DEV_AUTH=1`. When false the route is
@@ -88,6 +91,7 @@ impl AppState {
             email_sender: Arc::new(LogSender),
             signup_notify_to: None,
             beta_all_entitled,
+            trusted_proxy_ip: None,
             dev_auth: false,
             clock: Arc::new(system_now),
             buckets: Arc::new(Mutex::new(HashMap::new())),
@@ -98,6 +102,11 @@ impl AppState {
     /// Overrides the clock (tests only).
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_trusted_proxy_ip(mut self, ip: Option<IpAddr>) -> Self {
+        self.trusted_proxy_ip = ip.map(|ip| ip.to_canonical());
         self
     }
 

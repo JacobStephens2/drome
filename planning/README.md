@@ -22,6 +22,6 @@ source is in the repo root (`../`).
 
 ## Where the rest of the project lives (repo root, `../`)
 
-- **Code** — `../core` (Rust rules engine), `../ios` (SwiftUI app + widget), `../server` (Axum), `../infra` (OpenTofu), `../deploy` (compose / Caddy / Litestream + `../deploy/web` marketing site).
+- **Code** — `../core` (Rust rules engine), `../ios` (SwiftUI app + widget), `../server` (Axum), `../infra` (OpenTofu), `../deploy` (Compose / Litestream behind host Apache, plus the `../deploy/web` marketing site).
 - **Technical contracts** — [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md) (Phase 1) and [`../docs/PHASE2.md`](../docs/PHASE2.md) (Phase 2).
 - **Current status** — [`../status.md`](../status.md).

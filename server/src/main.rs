@@ -2,6 +2,7 @@
 //! serves the `/v1` API. Local dev: `cargo run -p drome-server` with a SQLite
 //! file beside it (docs/PHASE2.md "Dev process").
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use drome_server::email::{EmailSender, LogSender, ResendSender};
@@ -12,6 +13,15 @@ use drome_server::{build_router, db, AppState};
 async fn main() {
     let db_path = std::env::var("DROME_DB").unwrap_or_else(|_| "drome-server.sqlite".to_owned());
     let bind = std::env::var("DROME_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
+    let trusted_proxy_ip = std::env::var_os("DROME_TRUSTED_PROXY_IP").map(|value| {
+        value
+            .to_str()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .unwrap_or_else(|| {
+                eprintln!("DROME_TRUSTED_PROXY_IP must be a single IPv4 or IPv6 address");
+                std::process::exit(1);
+            })
+    });
     // Beta default: everyone entitled (docs/PHASE2.md "Entitlements").
     let beta_all_entitled = std::env::var("BETA_ALL_ENTITLED")
         .map(|v| v != "false" && v != "0")
@@ -58,6 +68,7 @@ async fn main() {
 
     let state = AppState::new(conn, Arc::new(JwtAppleVerifier::apple()), beta_all_entitled)
         .with_dev_auth(dev_auth)
+        .with_trusted_proxy_ip(trusted_proxy_ip)
         .with_email_sender(email_sender)
         .with_signup_notify_to(Some(signup_notify_to));
     if dev_auth {
@@ -77,7 +88,12 @@ async fn main() {
         }
     };
     eprintln!("drome-server listening on {bind} (db: {db_path})");
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }

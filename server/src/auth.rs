@@ -1,13 +1,15 @@
 //! Sign-in-with-Apple exchange, opaque bearer sessions (hashed at rest,
 //! rotating refresh), and the auth middleware (docs/PHASE2.md "Auth").
 
-use axum::extract::{Request, State};
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::{Extension, Json};
 use rand::{Rng, RngCore};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -17,12 +19,13 @@ use crate::AppState;
 /// Sessions live 30 days; a refresh rotates both tokens and resets the clock.
 const SESSION_TTL_SECS: i64 = 30 * 24 * 3_600;
 
-/// Email OTP: a six-digit code, good for 10 minutes, at most 5 guesses, and no
-/// more than one email per 30 seconds (inbox-spam backstop on top of the per-IP
-/// limiter). Same numbers recommended in docs/PHASE2.md "Auth".
+/// Email OTP limits for code expiry, per-code failures, resend, and the
+/// longer per-address failure window (docs/PHASE2.md "Auth").
 const EMAIL_CODE_TTL_SECS: i64 = 10 * 60;
 const MAX_EMAIL_CODE_ATTEMPTS: i64 = 5;
 const EMAIL_CODE_RESEND_COOLDOWN_SECS: i64 = 30;
+const MAX_EMAIL_ATTEMPTS: i64 = 8;
+const EMAIL_ATTEMPT_WINDOW_SECS: i64 = 15 * 60;
 const ACCOUNT_LINK_TTL_SECS: i64 = 5 * 60;
 
 /// A link code is issued only when the session that authenticated the request
@@ -350,10 +353,9 @@ pub async fn dev_auth(
 
 /// `POST /v1/auth/email/request` — email the caller a six-digit code. Always
 /// 204 for a well-formed address (no account-existence signal): the code both
-/// creates the account and signs in, so there is no "unknown email". A code
-/// issued within the resend cooldown is kept as-is (no new email). The code is
-/// stored ONLY as a hash; the plaintext exists just long enough to hand to the
-/// sender, which runs OUTSIDE the DB lock (a network call must never hold it).
+/// creates the account and signs in. The resend wait and attempt budget can
+/// suppress delivery even after a code has been consumed. Only the hash is
+/// stored, and the sender runs outside the database lock.
 pub async fn email_request(
     State(state): State<AppState>,
     Json(req): Json<EmailRequestBody>,
@@ -363,26 +365,27 @@ pub async fn email_request(
     let now = state.now_epoch();
 
     let code = {
-        let conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
-        // Resend cooldown: a very recent code stays valid and is not re-emailed,
-        // so a double-tap (or a hostile flood aimed at someone's inbox) can't
-        // spam mail — the client still advances to code entry (204).
-        let prior_created: Option<i64> = conn
+        let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+        let tx = conn.transaction().map_err(ApiError::internal)?;
+        carry_over_existing_email_code_limits(&tx, &email, now)?;
+        let cooling_down: bool = tx
             .query_row(
-                "SELECT created_at_epoch FROM email_code WHERE email = ?1",
-                params![email],
+                "SELECT EXISTS (SELECT 1 FROM email_code_limit
+                 WHERE email = ?1 AND resend_after_epoch > ?2)",
+                params![email, now],
                 |r| r.get(0),
             )
-            .optional()
             .map_err(ApiError::internal)?;
-        if let Some(created) = prior_created {
-            if now - created < EMAIL_CODE_RESEND_COOLDOWN_SECS {
-                return Ok(StatusCode::NO_CONTENT);
-            }
+        if cooling_down || email_attempts_exhausted(&tx, &email, now)? {
+            return Ok(StatusCode::NO_CONTENT);
         }
+        tx.execute(
+            "DELETE FROM email_code_limit WHERE MAX(resend_after_epoch, window_ends_at_epoch) <= ?1",
+            params![now],
+        )
+        .map_err(ApiError::internal)?;
         let code = generate_email_code();
-        // Upsert: a new request replaces any prior code and resets attempts.
-        conn.execute(
+        tx.execute(
             "INSERT INTO email_code (email, code_hash, expires_at_epoch, attempts, created_at_epoch)
              VALUES (?1, ?2, ?3, 0, ?4)
              ON CONFLICT(email) DO UPDATE SET
@@ -393,39 +396,155 @@ pub async fn email_request(
             params![email, hash_token(&code), now + EMAIL_CODE_TTL_SECS, now],
         )
         .map_err(ApiError::internal)?;
+        tx.execute(
+            "INSERT INTO email_code_limit (email, resend_after_epoch) VALUES (?1, ?2)
+             ON CONFLICT(email) DO UPDATE SET resend_after_epoch = excluded.resend_after_epoch",
+            params![email, now + EMAIL_CODE_RESEND_COOLDOWN_SECS],
+        )
+        .map_err(ApiError::internal)?;
+        tx.commit().map_err(ApiError::internal)?;
         code
     }; // DB lock dropped before the network send below.
 
     if let Err(err) = state.email_sender.send_login_code(&email, &code) {
         // A failed send must not strand an un-deliverable code: drop it so the
         // user gets a clean "try again" rather than a dead 10-minute window.
-        if let Ok(conn) = state.db.lock() {
-            let _ = conn.execute("DELETE FROM email_code WHERE email = ?1", params![email]);
+        let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+        let tx = conn.transaction().map_err(ApiError::internal)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM email_code WHERE email = ?1 AND created_at_epoch = ?2",
+                params![email, now],
+            )
+            .map_err(ApiError::internal)?;
+        if removed > 0 {
+            tx.execute(
+                "UPDATE email_code_limit SET resend_after_epoch = 0 WHERE email = ?1",
+                params![email],
+            )
+            .map_err(ApiError::internal)?;
         }
+        tx.commit().map_err(ApiError::internal)?;
         return Err(err);
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v1/auth/email/verify` — redeem a six-digit code for a session. On the
-/// first match: consume the code, upsert the account (identity `"email:" +
-/// email`, mirroring the `dev:` convention so it never collides with an Apple
-/// `sub`), and issue a session via the shared `issue_session` path. A wrong code
-/// burns one of `MAX_EMAIL_CODE_ATTEMPTS`; expiry / exhaustion delete the row.
+/// `POST /v1/auth/email/verify` — redeem a six-digit code for a session.
 pub async fn email_verify(
     State(state): State<AppState>,
     Json(req): Json<EmailVerifyBody>,
 ) -> Result<Json<AuthResponse>, ApiError> {
     let email = normalize_email(&req.email)
         .ok_or_else(|| ApiError::bad_request("enter a valid email address"))?;
-    let code = req.code.trim().to_owned();
+    let code = req.code.trim();
     if code.is_empty() {
         return Err(ApiError::bad_request("enter the code from your email"));
     }
     let now = state.now_epoch();
 
-    let conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
-    let row: Option<(String, i64, i64)> = conn
+    let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+    let tx = conn.transaction().map_err(ApiError::internal)?;
+    let tx = redeem_email_code(tx, &email, code, now)?;
+    let identity = format!("email:{email}");
+    let linked: Option<i64> = tx
+        .query_row(
+            "SELECT account_id FROM account_identity WHERE identity = ?1",
+            params![identity],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::internal)?;
+    // Legacy accounts may still be identified by their apple_sub row.
+    let is_new_account = linked.is_none() && !account_exists(&tx, &identity)?;
+    let account_id = if let Some(account_id) = linked {
+        tx.execute(
+            "UPDATE account SET email = ?1 WHERE id = ?2",
+            params![email, account_id],
+        )
+        .map_err(ApiError::internal)?;
+        account_id
+    } else {
+        tx.execute(
+            "INSERT INTO account (apple_sub, email, created_at_epoch) VALUES (?1, ?2, ?3)
+             ON CONFLICT(apple_sub) DO UPDATE SET email = excluded.email",
+            params![identity, email, now],
+        )
+        .map_err(ApiError::internal)?;
+        let account_id: i64 = tx
+            .query_row(
+                "SELECT id FROM account WHERE apple_sub = ?1",
+                params![identity],
+                |r| r.get(0),
+            )
+            .map_err(ApiError::internal)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO account_identity (identity, account_id) VALUES (?1, ?2)",
+            params![identity, account_id],
+        )
+        .map_err(ApiError::internal)?;
+        account_id
+    };
+
+    let resp = issue_session(&tx, account_id, now)?;
+    tx.commit().map_err(ApiError::internal)?;
+    // Drop the lock before the best-effort notification (see apple_auth).
+    drop(conn);
+    if is_new_account {
+        state.notify_signup(Some(&email));
+    }
+    Ok(Json(resp))
+}
+
+/// Carry over a pending code from before the separate limits table existed.
+/// Its issuance time is the only historical timestamp available for its attempts.
+fn carry_over_existing_email_code_limits(
+    tx: &Transaction<'_>,
+    email: &str,
+    now: i64,
+) -> Result<(), ApiError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO email_code_limit
+             (email, resend_after_epoch, window_ends_at_epoch, failed_attempts)
+         SELECT email, created_at_epoch + ?2,
+                CASE WHEN attempts > 0 THEN created_at_epoch + ?3 ELSE 0 END, attempts
+         FROM email_code WHERE email = ?1 AND created_at_epoch + ?3 > ?4",
+        params![
+            email,
+            EMAIL_CODE_RESEND_COOLDOWN_SECS,
+            EMAIL_ATTEMPT_WINDOW_SECS,
+            now
+        ],
+    )
+    .map_err(ApiError::internal)?;
+    Ok(())
+}
+
+fn email_attempts_exhausted(conn: &Connection, email: &str, now: i64) -> Result<bool, ApiError> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM email_code_limit
+         WHERE email = ?1 AND window_ends_at_epoch > ?2 AND failed_attempts >= ?3)",
+        params![email, now, MAX_EMAIL_ATTEMPTS],
+        |row| row.get(0),
+    )
+    .map_err(ApiError::internal)
+}
+
+/// Return the transaction with the code consumed on success. Commit failures
+/// here so they count even when the caller has no account changes to save.
+fn redeem_email_code<'a>(
+    tx: Transaction<'a>,
+    email: &str,
+    code: &str,
+    now: i64,
+) -> Result<Transaction<'a>, ApiError> {
+    carry_over_existing_email_code_limits(&tx, email, now)?;
+    if email_attempts_exhausted(&tx, email, now)? {
+        return Err(ApiError::too_many_requests(
+            "too many incorrect codes — wait before requesting a new one",
+        ));
+    }
+    let row: Option<(String, i64, i64)> = tx
         .query_row(
             "SELECT code_hash, expires_at_epoch, attempts FROM email_code WHERE email = ?1",
             params![email],
@@ -439,92 +558,40 @@ pub async fn email_verify(
             "that code isn't valid — request a new one",
         ));
     };
-    if now >= expires_at {
-        conn.execute("DELETE FROM email_code WHERE email = ?1", params![email])
+    let expired = now >= expires_at;
+    let usable = !expired && attempts < MAX_EMAIL_CODE_ATTEMPTS;
+    let matches = usable && hash_token(code) == code_hash;
+    if matches || !usable || attempts + 1 == MAX_EMAIL_CODE_ATTEMPTS {
+        tx.execute("DELETE FROM email_code WHERE email = ?1", params![email])
             .map_err(ApiError::internal)?;
-        return Err(ApiError::unauthorized(
-            "bad_code",
-            "that code expired — request a new one",
-        ));
-    }
-    if attempts >= MAX_EMAIL_CODE_ATTEMPTS {
-        conn.execute("DELETE FROM email_code WHERE email = ?1", params![email])
-            .map_err(ApiError::internal)?;
-        return Err(ApiError::unauthorized(
-            "bad_code",
-            "too many attempts — request a new one",
-        ));
-    }
-    // Preimage resistance (not secret comparison) is what protects the code, so
-    // a plain equality check is sufficient — same reasoning as the token hashes.
-    if hash_token(&code) != code_hash {
-        let next = attempts + 1;
-        if next >= MAX_EMAIL_CODE_ATTEMPTS {
-            // Last guess spent: invalidate the code entirely.
-            conn.execute("DELETE FROM email_code WHERE email = ?1", params![email])
-                .map_err(ApiError::internal)?;
-        } else {
-            conn.execute(
-                "UPDATE email_code SET attempts = ?2 WHERE email = ?1",
-                params![email, next],
-            )
-            .map_err(ApiError::internal)?;
-        }
-        return Err(ApiError::unauthorized("bad_code", "incorrect code"));
-    }
-
-    // Correct: single-use, so consume it before minting anything.
-    conn.execute("DELETE FROM email_code WHERE email = ?1", params![email])
-        .map_err(ApiError::internal)?;
-    let identity = format!("email:{email}");
-    let linked: Option<i64> = conn
-        .query_row(
-            "SELECT account_id FROM account_identity WHERE identity = ?1",
-            params![identity],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(ApiError::internal)?;
-    // A linked identity is a returning sign-in. An unlinked one is a new
-    // account unless the legacy apple_sub row already exists (ON CONFLICT
-    // would update, not insert — same check as the Apple path).
-    let is_new_account = linked.is_none() && !account_exists(&conn, &identity)?;
-    let account_id = if let Some(account_id) = linked {
-        conn.execute(
-            "UPDATE account SET email = ?1 WHERE id = ?2",
-            params![email, account_id],
-        )
-        .map_err(ApiError::internal)?;
-        account_id
     } else {
-        conn.execute(
-            "INSERT INTO account (apple_sub, email, created_at_epoch) VALUES (?1, ?2, ?3)
-             ON CONFLICT(apple_sub) DO UPDATE SET email = excluded.email",
-            params![identity, email, now],
+        tx.execute(
+            "UPDATE email_code SET attempts = attempts + 1 WHERE email = ?1",
+            params![email],
         )
         .map_err(ApiError::internal)?;
-        let account_id: i64 = conn
-            .query_row(
-                "SELECT id FROM account WHERE apple_sub = ?1",
-                params![identity],
-                |r| r.get(0),
-            )
-            .map_err(ApiError::internal)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO account_identity (identity, account_id) VALUES (?1, ?2)",
-            params![identity, account_id],
-        )
-        .map_err(ApiError::internal)?;
-        account_id
-    };
-
-    let resp = issue_session(&conn, account_id, now)?;
-    // Drop the lock before the best-effort notification (see apple_auth).
-    drop(conn);
-    if is_new_account {
-        state.notify_signup(Some(&email));
     }
-    Ok(Json(resp))
+    if matches {
+        return Ok(tx);
+    }
+    let message = if usable {
+        tx.execute(
+            "INSERT INTO email_code_limit (email, window_ends_at_epoch, failed_attempts)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(email) DO UPDATE SET
+                 failed_attempts = CASE WHEN window_ends_at_epoch <= ?3 THEN 1 ELSE failed_attempts + 1 END,
+                 window_ends_at_epoch = CASE WHEN window_ends_at_epoch <= ?3 THEN ?2 ELSE window_ends_at_epoch END",
+            params![email, now + EMAIL_ATTEMPT_WINDOW_SECS, now],
+        )
+        .map_err(ApiError::internal)?;
+        "incorrect code"
+    } else if expired {
+        "that code expired — request a new one"
+    } else {
+        "too many attempts — request a new one"
+    };
+    tx.commit().map_err(ApiError::internal)?;
+    Err(ApiError::unauthorized("bad_code", message))
 }
 
 /// Mint a single-use attach code for this account. Only the session that
@@ -609,38 +676,7 @@ pub async fn attach_account_link(
         ));
     }
 
-    let otp: Option<(String, i64, i64)> = tx
-        .query_row(
-            "SELECT code_hash, expires_at_epoch, attempts FROM email_code WHERE email = ?1",
-            params![email],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(ApiError::internal)?;
-    let Some((otp_hash, otp_expires, attempts)) = otp else {
-        return Err(ApiError::unauthorized(
-            "bad_code",
-            "request a new email code",
-        ));
-    };
-    if now >= otp_expires || attempts >= MAX_EMAIL_CODE_ATTEMPTS {
-        tx.execute("DELETE FROM email_code WHERE email = ?1", params![email])
-            .map_err(ApiError::internal)?;
-        tx.commit().map_err(ApiError::internal)?;
-        return Err(ApiError::unauthorized(
-            "bad_code",
-            "that email code expired",
-        ));
-    }
-    if hash_token(code) != otp_hash {
-        tx.execute(
-            "UPDATE email_code SET attempts = attempts + 1 WHERE email = ?1",
-            params![email],
-        )
-        .map_err(ApiError::internal)?;
-        tx.commit().map_err(ApiError::internal)?;
-        return Err(ApiError::unauthorized("bad_code", "incorrect email code"));
-    }
+    let tx = redeem_email_code(tx, &email, code, now)?;
 
     let identity = format!("email:{email}");
     let owner: Option<i64> = tx
@@ -668,8 +704,6 @@ pub async fn attach_account_link(
         params![email, account_id],
     )
     .map_err(ApiError::internal)?;
-    tx.execute("DELETE FROM email_code WHERE email = ?1", params![email])
-        .map_err(ApiError::internal)?;
     tx.execute(
         "DELETE FROM account_link_code WHERE code_hash = ?1",
         params![hash_token(&link_code)],
@@ -763,35 +797,30 @@ pub async fn public_auth_rate_limit(
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(&req);
-    state.check_auth_ip_rate_limit(&ip)?;
+    let ip = client_ip(&req, state.trusted_proxy_ip);
+    let key = ip.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+    state.check_auth_ip_rate_limit(&key)?;
     Ok(next.run(req).await)
 }
 
-/// Best-effort client IP. In production the server sits behind Caddy
-/// (docs/PHASE2.md), which overwrites `X-Forwarded-For` with the real client —
-/// so its first hop is trustworthy. Falls back to the socket peer, then a
-/// constant (dev with no proxy → a single coarse bucket, still a backstop).
-fn client_ip(req: &Request) -> String {
-    if let Some(xff) = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(first) = xff.split(',').next() {
-            let ip = first.trim();
-            if !ip.is_empty() {
-                return ip.to_owned();
-            }
+/// Apache appends the client address to X-Forwarded-For (docs/PHASE2.md).
+/// Only the last entry from the configured socket peer is authoritative.
+fn client_ip(req: &Request, trusted_proxy: Option<IpAddr>) -> Option<IpAddr> {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>()?;
+    let peer = peer.0.ip().to_canonical();
+    if Some(peer) == trusted_proxy {
+        let forwarded = req.headers().get_all("x-forwarded-for");
+        let client = forwarded
+            .iter()
+            .last()
+            .and_then(|field| field.as_bytes().rsplit(|byte| *byte == b',').next())
+            .and_then(|entry| std::str::from_utf8(entry).ok())
+            .and_then(|entry| entry.trim().parse::<IpAddr>().ok());
+        if let Some(client) = client {
+            return Some(client.to_canonical());
         }
     }
-    if let Some(peer) = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-    {
-        return peer.0.ip().to_string();
-    }
-    "unknown".to_owned()
+    Some(peer)
 }
 
 fn bearer_token(req: &Request) -> Result<String, ApiError> {
