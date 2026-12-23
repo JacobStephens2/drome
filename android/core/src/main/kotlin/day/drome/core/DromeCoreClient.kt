@@ -15,6 +15,7 @@ interface DromeCoreClient : AutoCloseable {
     suspend fun setDayCutoff(minutes: Int)
     suspend fun setStartDate(startDate: String)
 
+    suspend fun dayBoardSnapshot(includeHistory: Boolean): DayBoardSnapshot?
     suspend fun today(): TodayState
     suspend fun summary(): ChallengeSummary
     suspend fun dayState(date: String): DayState

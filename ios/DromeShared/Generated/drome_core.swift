@@ -641,6 +641,11 @@ public protocol DromeStoreProtocol: AnyObject, Sendable {
     
     func createChallenge(cfg: UniNewChallenge) throws  -> UniChallenge
     
+    /**
+     * One read of the active challenge and its board at the supplied local instant.
+     */
+    func dayBoardSnapshot(now: LocalInstant, includeHistory: Bool) throws  -> UniDayBoardSnapshot?
+    
     func dayState(date: String, now: LocalInstant) throws  -> UniDayState
     
     func exportCsv(now: LocalInstant) throws  -> String
@@ -978,6 +983,20 @@ open func createChallenge(cfg: UniNewChallenge)throws  -> UniChallenge  {
     uniffi_drome_core_fn_method_dromestore_create_challenge(
             self.uniffiCloneHandle(),
         FfiConverterTypeUniNewChallenge_lower(cfg),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * One read of the active challenge and its board at the supplied local instant.
+     */
+open func dayBoardSnapshot(now: LocalInstant, includeHistory: Bool)throws  -> UniDayBoardSnapshot?  {
+    return try  FfiConverterOptionTypeUniDayBoardSnapshot.lift(try rustCallWithError(FfiConverterTypeUniDromeError_lift) {
+        uniffiCallStatus in
+    uniffi_drome_core_fn_method_dromestore_day_board_snapshot(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeLocalInstant_lower(now),
+        FfiConverterBool.lower(includeHistory),uniffiCallStatus
     )
 })
 }
@@ -2081,6 +2100,80 @@ public func FfiConverterTypeUniContainerPreset_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeUniContainerPreset_lower(_ value: UniContainerPreset) -> RustBuffer {
     return FfiConverterTypeUniContainerPreset.lower(value)
+}
+
+
+public struct UniDayBoardSnapshot: Equatable, Hashable {
+    public var challenge: UniChallenge
+    public var today: UniTodayState
+    public var summary: UniChallengeSummary
+    public var presets: [UniContainerPreset]
+    public var previousDay: UniDayState?
+    public var extraUndoDates: [String: String]
+    public var history: [UniDayBrief]?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(challenge: UniChallenge, today: UniTodayState, summary: UniChallengeSummary, presets: [UniContainerPreset], previousDay: UniDayState?, extraUndoDates: [String: String], history: [UniDayBrief]?) {
+        self.challenge = challenge
+        self.today = today
+        self.summary = summary
+        self.presets = presets
+        self.previousDay = previousDay
+        self.extraUndoDates = extraUndoDates
+        self.history = history
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension UniDayBoardSnapshot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUniDayBoardSnapshot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UniDayBoardSnapshot {
+        return
+            try UniDayBoardSnapshot(
+                challenge: FfiConverterTypeUniChallenge.read(from: &buf), 
+                today: FfiConverterTypeUniTodayState.read(from: &buf), 
+                summary: FfiConverterTypeUniChallengeSummary.read(from: &buf), 
+                presets: FfiConverterSequenceTypeUniContainerPreset.read(from: &buf), 
+                previousDay: FfiConverterOptionTypeUniDayState.read(from: &buf), 
+                extraUndoDates: FfiConverterDictionaryStringString.read(from: &buf), 
+                history: FfiConverterOptionSequenceTypeUniDayBrief.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UniDayBoardSnapshot, into buf: inout [UInt8]) {
+        FfiConverterTypeUniChallenge.write(value.challenge, into: &buf)
+        FfiConverterTypeUniTodayState.write(value.today, into: &buf)
+        FfiConverterTypeUniChallengeSummary.write(value.summary, into: &buf)
+        FfiConverterSequenceTypeUniContainerPreset.write(value.presets, into: &buf)
+        FfiConverterOptionTypeUniDayState.write(value.previousDay, into: &buf)
+        FfiConverterDictionaryStringString.write(value.extraUndoDates, into: &buf)
+        FfiConverterOptionSequenceTypeUniDayBrief.write(value.history, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniDayBoardSnapshot_lift(_ buf: RustBuffer) throws -> UniDayBoardSnapshot {
+    return try FfiConverterTypeUniDayBoardSnapshot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUniDayBoardSnapshot_lower(_ value: UniDayBoardSnapshot) -> RustBuffer {
+    return FfiConverterTypeUniDayBoardSnapshot.lower(value)
 }
 
 
@@ -3968,6 +4061,78 @@ fileprivate struct FfiConverterOptionTypeUniChugCheck: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeUniDayBoardSnapshot: FfiConverterRustBuffer {
+    typealias SwiftType = UniDayBoardSnapshot?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeUniDayBoardSnapshot.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeUniDayBoardSnapshot.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeUniDayState: FfiConverterRustBuffer {
+    typealias SwiftType = UniDayState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeUniDayState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeUniDayState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceTypeUniDayBrief: FfiConverterRustBuffer {
+    typealias SwiftType = [UniDayBrief]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeUniDayBrief.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeUniDayBrief.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -4215,6 +4380,32 @@ fileprivate struct FfiConverterSequenceTypeUniWorkoutEntry: FfiConverterRustBuff
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringString: FfiConverterRustBuffer {
+    public static func write(_ value: [String: String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterString.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: String] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: String]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterString.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -4252,6 +4443,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_create_challenge() != 15512) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_drome_core_checksum_method_dromestore_day_board_snapshot() != 7265) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_drome_core_checksum_method_dromestore_day_state() != 35962) {

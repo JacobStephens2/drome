@@ -5,6 +5,8 @@ import day.drome.app.account.DromeApi
 import day.drome.app.account.LocalChallengeOwnerStore
 import day.drome.app.account.SessionStore
 import day.drome.app.account.SessionTokens
+import day.drome.core.DayBoardSnapshot
+import day.drome.core.DromeCoreClient
 import day.drome.core.MockDromeCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -23,6 +25,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -32,6 +35,60 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class AccountScreenStateTest {
+    @Test fun boardRefreshPublishesWaterAndInclusiveHistoryAndResetClearsIt() {
+        val fixture = MockDromeCore()
+        val core = object : DromeCoreClient by fixture {
+            override suspend fun activeChallenge() = error("Board refresh must use the snapshot")
+            override suspend fun today() = error("Board refresh must use the snapshot")
+            override suspend fun summary() = error("Board refresh must use the snapshot")
+            override suspend fun containerPresets() = error("Board refresh must use the snapshot")
+            override suspend fun calendar(fromDate: String, toDate: String) = error("Board refresh must use the snapshot")
+        }
+        withModel(core = core) { model ->
+            val loaded = model.state.first { !it.loading }
+            assertNull(loaded.error)
+            assertEquals("2026-06-21", loaded.challenge?.startDate)
+            assertEquals("2026-07-04", loaded.today?.date)
+            assertEquals(1_892L, loaded.today?.water?.totalMl)
+            assertEquals(loaded.today?.date, loaded.summary?.todayDate)
+            assertEquals("small", loaded.presets.first().id)
+            assertEquals(75, loaded.history.size)
+            assertEquals("2026-06-21", loaded.history.first().date)
+            assertEquals("2026-09-03", loaded.history.last().date)
+
+            model.logWater(200).join()
+            val updated = model.state.value
+            assertFalse(updated.loading)
+            assertNull(updated.error)
+            assertEquals(2_092L, updated.today?.day?.waterMl)
+            assertEquals(2_092L, updated.today?.water?.totalMl)
+            assertEquals(47_200L, updated.summary?.totalWaterMl)
+
+            model.resetAllData().join()
+            assertEquals(AppUiState(loading = false), model.state.value)
+        }
+    }
+
+    @Test fun boardReadFailureKeepsTheLastBoardAndShowsTheError() {
+        val fixture = MockDromeCore()
+        var failRead = false
+        val core = object : DromeCoreClient by fixture {
+            override suspend fun dayBoardSnapshot(includeHistory: Boolean): DayBoardSnapshot? {
+                check(!failRead) { "Board read failed" }
+                return fixture.dayBoardSnapshot(includeHistory)
+            }
+        }
+        withModel(core = core) { model ->
+            val loaded = model.state.first { !it.loading }
+            assertNotNull(loaded.today)
+
+            failRead = true
+            model.refresh().join()
+
+            assertEquals(loaded.copy(error = "Board read failed"), model.state.value)
+        }
+    }
+
     @Test fun signOutClearsAccountScreenState() = withModel { model ->
         model.showFirstAccount()
 
@@ -123,13 +180,14 @@ class AccountScreenStateTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun withModel(
         store: SessionStore = MemorySessionStore(),
+        core: DromeCoreClient? = null,
         beforeGroupResponse: () -> Unit = {},
         block: suspend (AppViewModel) -> Unit,
     ) = Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
         Dispatchers.setMain(main)
         try {
             runBlocking {
-                val core = MockDromeCore().apply { resetAllData() }
+                val localCore = core ?: MockDromeCore().apply { resetAllData() }
                 val owner = object : LocalChallengeOwnerStore {
                     private var id: Long? = null
                     override fun read() = id
@@ -137,7 +195,7 @@ class AccountScreenStateTest {
                 }
                 val model = withContext(Dispatchers.Main) {
                     val api = DromeApi("http://127.0.0.1:1", fixtureClient(beforeGroupResponse))
-                    AppViewModel(core, api, store, owner, onLocalDataChanged = {})
+                    AppViewModel(localCore, api, store, owner, onLocalDataChanged = {})
                 }
                 try {
                     withTimeout(20_000) { block(model) }

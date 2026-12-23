@@ -81,6 +81,7 @@ class LiveDromeCore private constructor(
     override suspend fun setDayCutoff(minutes: Int) = call { it.setDayCutoff(minutes.coerceIn(0, 1_439).toUInt(), now()) }
     override suspend fun setStartDate(startDate: String) = call { it.setStartDate(startDate, now()) }
 
+    override suspend fun dayBoardSnapshot(includeHistory: Boolean) = call { it.dayBoardSnapshot(now(), includeHistory) }
     override suspend fun today() = call { it.today(now()) }
     override suspend fun summary() = call { it.summary(now()) }
     override suspend fun dayState(date: String) = call { it.dayState(date, now()) }

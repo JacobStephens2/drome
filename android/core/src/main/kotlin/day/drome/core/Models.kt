@@ -8,6 +8,7 @@ typealias Challenge = day.drome.core.generated.Challenge
 typealias ChallengeSummary = day.drome.core.generated.ChallengeSummary
 typealias ChugCheck = day.drome.core.generated.ChugCheck
 typealias ContainerPreset = day.drome.core.generated.ContainerPreset
+typealias DayBoardSnapshot = day.drome.core.generated.DayBoardSnapshot
 typealias DayBrief = day.drome.core.generated.DayBrief
 typealias DayState = day.drome.core.generated.DayState
 typealias DromeException = day.drome.core.generated.DromeException

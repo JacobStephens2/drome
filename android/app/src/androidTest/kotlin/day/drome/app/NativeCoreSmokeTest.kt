@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import day.drome.core.AccessTokenProvider
 import day.drome.core.ChallengeDraft
+import day.drome.core.ContainerPreset
 import day.drome.core.DromeException
 import day.drome.core.LiveDromeCore
 import day.drome.core.SyncEngine
@@ -38,6 +39,46 @@ class NativeCoreSmokeTest {
             assertEquals(473, result.dayState.waterMl)
             assertNotNull(core.today())
             assertTrue(core.exportJson().contains("challenge"))
+        }
+    }
+
+    @Test fun dayBoardSnapshotReadsTheRealStoreAndClearsAfterReset() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "native-board-").toFile()
+        try {
+            LiveDromeCore.open(directory.resolve("board.sqlite").absolutePath).use { core ->
+                assertNull(core.dayBoardSnapshot(includeHistory = true))
+                val challenge = core.createChallenge(ChallengeDraft(startDate = "2026-07-20", lengthDays = 3))
+                val preset = ContainerPreset("bottle", "Bottle", 473, 0)
+                core.updatePresets(listOf(preset))
+                core.setDayCutoff(180)
+                val loggedDate = checkNotNull(core.dayBoardSnapshot(includeHistory = false)).today.date
+                core.logWater(473, effectiveDate = loggedDate)
+                core.logDiet(effectiveDate = loggedDate)
+
+                val board = checkNotNull(core.dayBoardSnapshot(includeHistory = true))
+                assertEquals(challenge.id, board.challenge.id)
+                assertEquals(180u, board.challenge.dayCutoffMinutes)
+                assertEquals(listOf(preset), board.presets)
+                val loggedToday = board.today.date == loggedDate
+                assertEquals(if (loggedToday) 473L else 0L, board.today.day.waterMl)
+                assertEquals(board.today.day.waterMl, board.today.water.totalMl)
+                assertEquals(loggedToday, board.today.day.dietDone)
+                assertEquals(board.today.date, board.summary.todayDate)
+                assertEquals(473L, board.summary.totalWaterMl)
+                assertNotNull(board.previousDay)
+                assertTrue(board.extraUndoDates.isEmpty())
+                assertEquals(
+                    listOf("2026-07-20", "2026-07-21", "2026-07-22"),
+                    board.history?.map { it.date },
+                )
+                assertNull(checkNotNull(core.dayBoardSnapshot(includeHistory = false)).history)
+
+                core.resetAllData()
+                assertNull(core.dayBoardSnapshot(includeHistory = true))
+            }
+        } finally {
+            directory.deleteRecursively()
         }
     }
 

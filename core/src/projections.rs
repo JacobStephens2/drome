@@ -502,6 +502,9 @@ impl Projection {
     pub fn current_run(&self, today: NaiveDate) -> Result<u32> {
         let end_date = self.date_at_index(i64::from(self.length_days))?;
         let anchor = today.min(end_date);
+        if anchor < self.start_date {
+            return Ok(0);
+        }
         let mut cursor = if self.day_state(anchor).core_complete {
             anchor
         } else {
