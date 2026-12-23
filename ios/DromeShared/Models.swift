@@ -306,6 +306,15 @@ struct ChallengeSummary: Sendable, Hashable {
     var currentRun: Int
 }
 
+struct DayBoardSnapshot: Sendable {
+    var challenge: Challenge
+    var today: TodayState
+    var summary: ChallengeSummary
+    var presets: [ContainerPreset]
+    var previousDay: DayState?
+    var extraUndoDates: [String: DayDate]
+}
+
 /// Compact per-day row for the backfill grid and history calendar.
 struct DayBrief: Identifiable, Sendable, Hashable {
     var date: DayDate

@@ -706,8 +706,8 @@ final class AppModel {
 
     func refresh() {
         do {
-            challenge = try client.activeChallenge()
-            guard challenge != nil else {
+            guard let board = try client.dayBoardSnapshot() else {
+                challenge = nil
                 todayState = nil
                 summary = nil
                 waterState = nil
@@ -718,39 +718,16 @@ final class AppModel {
                 lastErrorMessage = nil
                 return
             }
-            todayState = try client.today()
-            summary = try client.summary()
-            waterState = try client.waterState()
-            presets = try client.containerPresets()
-            // Yesterday is best-effort: its failure never blocks the board.
-            if let today = todayState?.date, let yesterday = Self.shift(today, by: -1) {
-                yesterdayState = try? client.dayState(date: yesterday)
-            } else {
-                yesterdayState = nil
-            }
-            refreshWeekExtraRevocability()
+            challenge = board.challenge
+            todayState = board.today
+            summary = board.summary
+            waterState = board.today.water
+            presets = board.presets
+            yesterdayState = board.previousDay
+            weekExtraRevocableDates = board.extraUndoDates
         } catch {
             lastErrorMessage = "\(error)"
         }
-    }
-
-    /// Weekly-extra toggle-off support: per done extra, find the date its
-    /// live event sits on. Best-effort like yesterday — a lookup failure just
-    /// leaves that extra's toggle-off unavailable (renders plain done).
-    private func refreshWeekExtraRevocability() {
-        var dates: [String: DayDate] = [:]
-        if let today = todayState {
-            for extra in today.weekExtras where extra.doneThisWeek {
-                guard let doneDate = extra.doneOnDate else { continue }
-                let revocable = doneDate == today.date
-                    ? today.day.revocable
-                    : (try? client.dayState(date: doneDate))?.revocable
-                if revocable?.extraIds.contains(extra.id) == true {
-                    dates[extra.id] = doneDate
-                }
-            }
-        }
-        weekExtraRevocableDates = dates
     }
 
     // MARK: - Water intents (anti-chug flow)
@@ -1058,24 +1035,6 @@ final class AppModel {
         WidgetCenter.shared.reloadAllTimelines()
         // Opportunistic sync after any log/revoke-task (no-op when signed out).
         pokeSync()
-    }
-
-    // MARK: - Date plumbing (calendar-date arithmetic only; attribution stays in core)
-
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = Calendar(identifier: .gregorian)
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = .current
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    private static func shift(_ date: DayDate, by days: Int) -> DayDate? {
-        guard let base = dayFormatter.date(from: date),
-              let shifted = Calendar.current.date(byAdding: .day, value: days, to: base)
-        else { return nil }
-        return dayFormatter.string(from: shifted)
     }
 }
 
