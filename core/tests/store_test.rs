@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use drome_core::{
-    BackfilledDay, DromeError, DromeStore, LocalInstant, NewChallenge, RevocableTask, RulesetKind,
-    JOB_EXTRA_ID,
+    BackfilledDay, ContainerPreset, DromeError, DromeStore, LocalInstant, NewChallenge,
+    RevocableTask, RulesetKind, JOB_EXTRA_ID,
 };
 use tempfile::TempDir;
 
@@ -103,6 +103,161 @@ fn demo_store() -> (TempDir, String, Arc<DromeStore>) {
         .backfill_days(days, at("2026-07-04", 9, 5))
         .expect("backfill");
     (dir, path, store)
+}
+
+#[test]
+fn day_board_snapshot_is_empty_before_start_and_after_reset() {
+    let (_dir, _path, store) = open_store();
+    let now = at("2026-07-04", 9, 0);
+    assert!(store.day_board_snapshot(now, true).unwrap().is_none());
+
+    let challenge = store
+        .create_challenge(challenge_cfg(RulesetKind::Flexible, "2026-07-04", now))
+        .unwrap();
+    let board = store.day_board_snapshot(now, false).unwrap().unwrap();
+    assert_eq!(board.challenge, challenge);
+    assert_eq!(board.today.date, "2026-07-04");
+    assert!(board.history.is_none());
+
+    store.reset_all_data().unwrap();
+    assert!(store.day_board_snapshot(now, false).unwrap().is_none());
+}
+
+#[test]
+fn day_board_snapshot_agrees_with_focused_reads_at_the_cutoff() {
+    let (_dir, _path, store) = demo_store();
+    let midnight_pour = at("2026-07-04", 2, 0);
+    store.log_water(500, midnight_pour, None).unwrap();
+    let before_cutoff = at("2026-07-04", 3, 59);
+    let board = store
+        .day_board_snapshot(before_cutoff, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(board.today.date, "2026-07-03");
+    assert_eq!(board.today.day_index, 13);
+    assert_eq!(board.today.day.water_ml, 500);
+    assert_eq!(board.today.water.total_ml, 500);
+    assert_eq!(board.summary.today_date, "2026-07-03");
+    assert_eq!(board.summary.today_day_index, 13);
+    assert!(board.history.is_none());
+
+    store.set_day_cutoff(60, at("2026-07-04", 4, 0)).unwrap();
+    let now = at("2026-07-04", 10, 0);
+    store.log_water(700, now, None).unwrap();
+    let preset = |id: &str, sort_order| ContainerPreset {
+        id: id.into(),
+        name: id.into(),
+        ml: 473,
+        sort_order,
+    };
+    store
+        .update_presets(vec![preset("z", 2), preset("b", 1), preset("a", 1)], now)
+        .unwrap();
+
+    let board = store.day_board_snapshot(now, true).unwrap().unwrap();
+    let old_day = board.previous_day.unwrap();
+    assert_eq!(board.challenge.day_cutoff_minutes, 60);
+    assert_eq!(board.challenge, store.active_challenge().unwrap().unwrap());
+    assert_eq!(board.today.date, "2026-07-04");
+    assert_eq!(board.today.day, store.today(now).unwrap().day);
+    assert_eq!(board.today.day.water_ml, 700);
+    assert_eq!(board.today.water.total_ml, 700);
+    assert_eq!(
+        board.today.water.pace_target_ml,
+        store.water_state(now).unwrap().pace_target_ml
+    );
+    assert_eq!(board.summary.today_date, "2026-07-04");
+    assert_eq!(board.summary.today_day_index, 14);
+    assert_eq!(board.summary.total_water_ml, 1_200);
+    assert_eq!(board.summary, store.summary(now).unwrap());
+    assert_eq!(old_day.date, "2026-07-03");
+    assert_eq!(old_day.water_ml, 500);
+    assert_eq!(old_day, store.day_state("2026-07-03".into(), now).unwrap());
+    assert_eq!(
+        board.presets,
+        vec![preset("a", 1), preset("b", 1), preset("z", 2)]
+    );
+    assert_eq!(board.presets, store.container_presets().unwrap());
+
+    let history = board.history.unwrap();
+    assert_eq!(history.len(), 75);
+    assert_eq!(history[0].date, "2026-06-21");
+    assert!(history[0].is_backfilled && history[0].core_complete);
+    assert!(history[12].is_backfilled && !history[12].core_complete);
+    assert_eq!(history[74].date, "2026-09-03");
+    assert_eq!(history[74].day_index, 75);
+    let dates_and_status = |days: Vec<drome_core::DayBrief>| {
+        days.into_iter()
+            .map(|day| {
+                (
+                    day.date,
+                    day.day_index,
+                    day.in_range,
+                    day.core_complete,
+                    day.is_backfilled,
+                    day.is_closed,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        dates_and_status(history),
+        dates_and_status(
+            store
+                .calendar("2026-06-21".into(), "2026-09-03".into(), now)
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn day_board_snapshot_prefers_live_extra_undo_over_backfill() {
+    let (_dir, _path, store) = demo_store();
+    let now = at("2026-06-24", 9, 0);
+    let backfill_only = store.day_board_snapshot(now, false).unwrap().unwrap();
+    assert!(backfill_only.today.week_extras[0].done);
+    assert_eq!(
+        backfill_only.today.week_extras[0].done_on_date.as_deref(),
+        Some("2026-06-23")
+    );
+    assert!(backfill_only.extra_undo_dates.is_empty());
+
+    store
+        .log_extra_done(JOB_EXTRA_ID.into(), now, None)
+        .unwrap();
+    let live = store.day_board_snapshot(now, false).unwrap().unwrap();
+    assert!(live.today.week_extras[0].done);
+    assert_eq!(
+        live.today.week_extras[0].done_on_date.as_deref(),
+        Some("2026-06-24")
+    );
+    assert_eq!(live.extra_undo_dates[JOB_EXTRA_ID], "2026-06-24");
+    store
+        .revoke_task(
+            live.extra_undo_dates[JOB_EXTRA_ID].clone(),
+            RevocableTask::Extra {
+                id: JOB_EXTRA_ID.into(),
+            },
+            now,
+        )
+        .unwrap();
+    let revoked = store.day_board_snapshot(now, false).unwrap().unwrap();
+    assert!(revoked.today.week_extras[0].done);
+    assert!(revoked.extra_undo_dates.is_empty());
+}
+
+#[test]
+fn day_board_snapshot_omits_an_unrepresentable_previous_day() {
+    let (_dir, _path, store) = demo_store();
+    let now = LocalInstant {
+        epoch_secs: drome_core::time::wall_secs_at_midnight(chrono::NaiveDate::MIN).unwrap()
+            + 240 * 60,
+        tz_offset_secs: 0,
+    };
+    let board = store.day_board_snapshot(now, false).unwrap().unwrap();
+    assert!(board.today.out_of_range);
+    assert_eq!(board.summary.current_run, 0);
+    assert!(board.previous_day.is_none());
 }
 
 #[test]

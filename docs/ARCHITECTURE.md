@@ -156,9 +156,7 @@ update_presets(presets: Vec<ContainerPreset>) / set_extra_enabled(id, bool)
 container_presets() -> Vec<ContainerPreset> / extra_defs() -> Vec<ExtraDef>
 set_current_book(title) / set_water_goal(ml, now)       // goal change = event
 set_diet_description(desc) / set_waking_window(start_minutes, end_minutes)  // display/pacing config; safe to edit mid-challenge
-// NOTE: day_cutoff_minutes has deliberately NO setter — changing it mid-challenge would
-// re-attribute past events (could flip completed days). Needs goal_changed-style
-// as-of-day semantics; deferred past Phase 1. UI shows the value read-only.
+set_day_cutoff(minutes, now)  // forward-only event. Earlier logs retain their cutoff.
 import_json(snapshot: String) -> ()   // restore an export_json snapshot; only into a store with no active challenge
 reset_all_data() -> ()   // wipe EVERYTHING (events/challenge/presets/extra_defs) back to never-used, ONE transaction: append-only triggers dropped and recreated identically inside it (failure = complete no-op); VACUUM after commit is best-effort. Settings "Start over" only; the app layer owns photos/flags/widget cleanup
 // Every write path runs its precondition read (active challenge / target rows) and its
@@ -182,6 +180,7 @@ day_state(date, now) -> DayState
 today(now) -> TodayState        // date, day_index, DayState, WaterState, week extras
 summary(now) -> ChallengeSummary
 calendar(from_date, to_date, now) -> Vec<DayBrief>      // for backfill grid + history
+day_board_snapshot(now, include_history) -> Option<DayBoardSnapshot>
 water_state(now) -> WaterState
 check_chug(now, add_ml) -> ChugCheck
 share_card(date, now) -> ShareCardData                  // day #, task states, run, workouts w/ durations+outdoor, ruleset label; NO photo refs
@@ -205,6 +204,25 @@ event of the kind is attributed there — tasks satisfied only by `day_backfille
 read false. Errors: `DromeError` enum → Swift `throws`. All API types are UniFFI
 Records/Enums; dates are "YYYY-MM-DD" strings; core validates and never panics across
 the FFI boundary.
+
+### Day board read
+
+`day_board_snapshot` reads the active challenge, its event log, sorted presets, and extra
+definitions under the connection mutex in one deferred SQLite read transaction. The
+active-challenge query pins the WAL snapshot. The transaction and mutex are released
+before building the projection, so a concurrent write can commit while the board loads.
+
+One projection uses the stored initial cutoff for event attribution and exposes the
+current projected cutoff on the returned challenge. From the supplied `LocalInstant`,
+it derives one attributed today for task status, water pace, and challenge summary.
+The result also carries the previous calendar day's state when representable and the
+undo date for each extra whose reported completion date has a live, revocable event.
+
+With `include_history` enabled, history covers the challenge start through its final
+day, inclusive, within the calendar's 1,000-day limit. Android requests that history
+and publishes it with the rest of the board. A successful empty result clears the board.
+A typed read error preserves the last fully loaded board and goes to the app's existing
+error state. Focused reads remain available to callers such as widgets and reminders.
 
 ## Swift layer contracts
 

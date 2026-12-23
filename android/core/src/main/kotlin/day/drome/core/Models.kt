@@ -33,6 +33,16 @@ object CoreTasks {
     fun extra(id: String): RevocableTask = day.drome.core.generated.RevocableTask.Extra(id)
 }
 
+data class DayBoardSnapshot(
+    val challenge: Challenge,
+    val today: TodayState,
+    val summary: ChallengeSummary,
+    val presets: List<ContainerPreset>,
+    val previousDay: DayState?,
+    val extraUndoDates: Map<String, String>,
+    val history: List<DayBrief>?,
+)
+
 data class ChallengeDraft(
     val startDate: String? = null,
     val ruleset: RulesetKind = RulesetKind.FLEXIBLE,

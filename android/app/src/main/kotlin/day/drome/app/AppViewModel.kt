@@ -309,24 +309,15 @@ class AppViewModel internal constructor(
 
     private suspend fun reload() {
         _state.value = _state.value.copy(loading = true, error = null)
-        val challenge = core.activeChallenge()
-        val today = challenge?.let { core.today() }
-        val summary = challenge?.let { core.summary() }
-        val presets = challenge?.let { core.containerPresets() }.orEmpty()
-        val history = challenge?.let {
-            core.calendar(
-                it.startDate,
-                java.time.LocalDate.parse(it.startDate).plusDays(it.lengthDays.toLong() - 1).toString(),
-            )
-        }.orEmpty()
+        val board = core.dayBoardSnapshot(includeHistory = true)
         setAccount(account.current()?.accountId)
         _state.value = _state.value.copy(
             loading = false,
-            challenge = challenge,
-            today = today,
-            summary = summary,
-            presets = presets,
-            history = history,
+            challenge = board?.challenge,
+            today = board?.today,
+            summary = board?.summary,
+            presets = board?.presets.orEmpty(),
+            history = board?.history.orEmpty(),
         )
     }
 }

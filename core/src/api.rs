@@ -1,8 +1,10 @@
 //! The UniFFI-exported surface: `DromeStore` plus every record/enum crossing
 //! the FFI (docs/ARCHITECTURE.md, "Core public API").
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -255,6 +257,17 @@ pub struct DayBrief {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct DayBoardSnapshot {
+    pub challenge: Challenge,
+    pub today: TodayState,
+    pub summary: ChallengeSummary,
+    pub presets: Vec<ContainerPreset>,
+    pub previous_day: Option<DayState>,
+    pub extra_undo_dates: HashMap<String, String>,
+    pub history: Option<Vec<DayBrief>>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct ShareCardWorkout {
     pub duration_min: u32,
     pub outdoor: bool,
@@ -467,20 +480,7 @@ impl DromeStore {
     pub fn container_presets(&self) -> Result<Vec<ContainerPreset>, DromeError> {
         let conn = self.lock()?;
         let challenge = require_active(&conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, ml, sort_order FROM container_presets
-             WHERE challenge_id = ?1 ORDER BY sort_order, id",
-        )?;
-        let rows = stmt.query_map(params![challenge.id], |row| {
-            Ok(ContainerPreset {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                ml: row.get(2)?,
-                sort_order: row.get(3)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(DromeError::from)
+        load_presets(&conn, &challenge.id)
     }
 
     /// `now` stamps the extras config-LWW slot (docs/PHASE2.md).
@@ -1164,59 +1164,17 @@ impl DromeStore {
     pub fn today(&self, now: LocalInstant) -> Result<TodayState, DromeError> {
         let conn = self.lock()?;
         let loaded = load(&conn)?;
-        let proj = &loaded.projection;
-        let date = proj.attribute(now, None)?;
-        let day = proj.day_state(date);
-        let week_idx = time::week_index(day.day_index);
-
-        let minutes = time::minutes_into_day(now, date)?;
-        let water = water::compute_water_state(
-            day.water_ml,
-            day.water_goal_ml,
-            minutes,
-            loaded.challenge.waking_start_minutes,
-            loaded.challenge.waking_end_minutes,
-        );
-
-        let mut week_extras = Vec::new();
-        for extra in load_extra_defs(&conn, &loaded.challenge.id)? {
-            if !extra.enabled {
-                continue;
-            }
-            let (done, done_on_date) = match extra.cadence {
-                Cadence::Weekly => {
-                    let on = proj.week_extra_done_on(&extra.id, week_idx)?;
-                    (on.is_some(), on.map(time::format_date))
-                }
-                Cadence::Daily => {
-                    let done = proj.extra_done_on(&extra.id, date);
-                    (done, done.then(|| day.date.clone()))
-                }
-            };
-            week_extras.push(WeekExtraState {
-                extra_id: extra.id,
-                name: extra.name,
-                cadence: extra.cadence,
-                week_index: clamp_u32(week_idx, 1),
-                done,
-                done_on_date,
-            });
-        }
-
-        Ok(TodayState {
-            date: day.date.clone(),
-            day_index: clamp_index(day.day_index, loaded.challenge.length_days),
-            out_of_range: !day.in_range,
-            day,
-            water,
-            week_extras,
-        })
+        let date = loaded.projection.attribute(now, None)?;
+        let extras = load_extra_defs(&conn, &loaded.challenge.id)?;
+        let (today, _) = build_today(&loaded.challenge, &loaded.projection, extras, date, now)?;
+        Ok(today)
     }
 
     pub fn summary(&self, now: LocalInstant) -> Result<ChallengeSummary, DromeError> {
         let conn = self.lock()?;
         let loaded = load(&conn)?;
-        build_summary(&loaded, now)
+        let date = loaded.projection.attribute(now, None)?;
+        build_summary(&loaded.challenge, &loaded.projection, date)
     }
 
     pub fn calendar(
@@ -1228,32 +1186,57 @@ impl DromeStore {
         let from = time::parse_date(&from_date)?;
         let to = time::parse_date(&to_date)?;
         now.wall_secs()?;
-        if from > to {
-            return Err(DromeError::InvalidArgument(
-                "from_date must be <= to_date".into(),
-            ));
-        }
-        let span = to.signed_duration_since(from).num_days();
-        if span >= MAX_CALENDAR_SPAN_DAYS {
-            return Err(DromeError::InvalidArgument(format!(
-                "calendar range is capped at {MAX_CALENDAR_SPAN_DAYS} days"
-            )));
-        }
+        let days = calendar_days(from, to)?;
         let conn = self.lock()?;
         let loaded = load(&conn)?;
-        let mut briefs = Vec::with_capacity((span + 1) as usize);
-        for date in from.iter_days().take_while(|d| *d <= to) {
-            let day = loaded.projection.day_state(date);
-            briefs.push(DayBrief {
-                date: day.date,
-                day_index: day.day_index,
-                in_range: day.in_range,
-                core_complete: day.core_complete,
-                is_backfilled: day.is_backfilled,
-                is_closed: day.is_closed,
-            });
-        }
-        Ok(briefs)
+        Ok(build_calendar(&loaded.projection, from, days))
+    }
+
+    /// One read of the active challenge and its board at the supplied local instant.
+    pub fn day_board_snapshot(
+        &self,
+        now: LocalInstant,
+        include_history: bool,
+    ) -> Result<Option<DayBoardSnapshot>, DromeError> {
+        let (mut challenge, events, presets, extras) = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            // The active-challenge query pins the WAL snapshot for the remaining reads.
+            let Some(challenge) = load_active_challenge(&tx)? else {
+                return Ok(None);
+            };
+            let events = load_events(&tx, &challenge.id)?;
+            let presets = load_presets(&tx, &challenge.id)?;
+            let extras = load_extra_defs(&tx, &challenge.id)?;
+            tx.commit()?;
+            (challenge, events, presets, extras)
+        };
+
+        let projection = Projection::build(&challenge, &events)?;
+        challenge.day_cutoff_minutes = projection.current_day_cutoff_minutes();
+        let date = projection.attribute(now, None)?;
+        let (today, extra_undo_dates) = build_today(&challenge, &projection, extras, date, now)?;
+        let summary = build_summary(&challenge, &projection, date)?;
+        let previous_day = date
+            .pred_opt()
+            .map(|previous| projection.day_state(previous));
+        let history = if include_history {
+            let from = projection.start_date();
+            let to = projection.date_at_index(i64::from(challenge.length_days))?;
+            Some(build_calendar(&projection, from, calendar_days(from, to)?))
+        } else {
+            None
+        };
+
+        Ok(Some(DayBoardSnapshot {
+            challenge,
+            today,
+            summary,
+            presets,
+            previous_day,
+            extra_undo_dates,
+            history,
+        }))
     }
 
     pub fn water_state(&self, now: LocalInstant) -> Result<WaterState, DromeError> {
@@ -1324,7 +1307,8 @@ impl DromeStore {
         let loaded = load(&conn)?;
         let presets = load_presets(&conn, &loaded.challenge.id)?;
         let extras = load_extra_defs(&conn, &loaded.challenge.id)?;
-        let summary = build_summary(&loaded, now)?;
+        let date = loaded.projection.attribute(now, None)?;
+        let summary = build_summary(&loaded.challenge, &loaded.projection, date)?;
         export::export_json(
             &loaded.challenge,
             &presets,
@@ -1760,25 +1744,112 @@ pub(crate) fn validate_challenge_config(
     Ok(())
 }
 
-fn build_summary(loaded: &Loaded, now: LocalInstant) -> Result<ChallengeSummary, DromeError> {
-    let proj = &loaded.projection;
-    let today = proj.attribute(now, None)?;
+fn build_today(
+    challenge: &Challenge,
+    proj: &Projection,
+    extras: Vec<ExtraDef>,
+    date: NaiveDate,
+    now: LocalInstant,
+) -> Result<(TodayState, HashMap<String, String>), DromeError> {
+    let day = proj.day_state(date);
+    let week_idx = time::week_index(day.day_index);
+    let minutes = time::minutes_into_day(now, date)?;
+    let water = water::compute_water_state(
+        day.water_ml,
+        day.water_goal_ml,
+        minutes,
+        challenge.waking_start_minutes,
+        challenge.waking_end_minutes,
+    );
+
+    let mut week_extras = Vec::new();
+    let mut extra_undo_dates = HashMap::new();
+    for extra in extras.into_iter().filter(|extra| extra.enabled) {
+        let done_on = match extra.cadence {
+            Cadence::Weekly => proj.week_extra_done_on(&extra.id, week_idx)?,
+            Cadence::Daily => proj.extra_done_on(&extra.id, date).then_some(date),
+        };
+        let done_on_date = done_on.map(|completed_date| {
+            let formatted = time::format_date(completed_date);
+            if proj.extra_revocable_on(&extra.id, completed_date) {
+                extra_undo_dates.insert(extra.id.clone(), formatted.clone());
+            }
+            formatted
+        });
+        week_extras.push(WeekExtraState {
+            extra_id: extra.id,
+            name: extra.name,
+            cadence: extra.cadence,
+            week_index: clamp_u32(week_idx, 1),
+            done: done_on_date.is_some(),
+            done_on_date,
+        });
+    }
+
+    let today = TodayState {
+        date: day.date.clone(),
+        day_index: clamp_index(day.day_index, challenge.length_days),
+        out_of_range: !day.in_range,
+        day,
+        water,
+        week_extras,
+    };
+    Ok((today, extra_undo_dates))
+}
+
+fn build_summary(
+    challenge: &Challenge,
+    proj: &Projection,
+    today: NaiveDate,
+) -> Result<ChallengeSummary, DromeError> {
     let raw_idx = time::day_index(proj.start_date(), today);
     let (total_workouts, total_outdoor_workouts, total_pages, total_water_ml) = proj.totals();
     Ok(ChallengeSummary {
         days_complete_count: proj.days_complete_count()?,
         current_run: proj.current_run(today)?,
-        today_day_index: clamp_index(raw_idx, loaded.challenge.length_days),
-        today_out_of_range: raw_idx < 1 || raw_idx > i64::from(loaded.challenge.length_days),
+        today_day_index: clamp_index(raw_idx, challenge.length_days),
+        today_out_of_range: raw_idx < 1 || raw_idx > i64::from(challenge.length_days),
         today_raw_day_index: raw_idx,
         today_date: time::format_date(today),
         total_workouts,
         total_outdoor_workouts,
         total_pages,
         total_water_ml,
-        start_date: loaded.challenge.start_date.clone(),
-        length_days: loaded.challenge.length_days,
+        start_date: challenge.start_date.clone(),
+        length_days: challenge.length_days,
     })
+}
+
+fn calendar_days(from: NaiveDate, to: NaiveDate) -> Result<usize, DromeError> {
+    if from > to {
+        return Err(DromeError::InvalidArgument(
+            "from_date must be <= to_date".into(),
+        ));
+    }
+    let span = to.signed_duration_since(from).num_days();
+    if span >= MAX_CALENDAR_SPAN_DAYS {
+        return Err(DromeError::InvalidArgument(format!(
+            "calendar range is capped at {MAX_CALENDAR_SPAN_DAYS} days"
+        )));
+    }
+    Ok((span + 1) as usize)
+}
+
+fn build_calendar(proj: &Projection, from: NaiveDate, days: usize) -> Vec<DayBrief> {
+    from.iter_days()
+        .take(days)
+        .map(|date| {
+            let day = proj.day_state(date);
+            DayBrief {
+                date: day.date,
+                day_index: day.day_index,
+                in_range: day.in_range,
+                core_complete: day.core_complete,
+                is_backfilled: day.is_backfilled,
+                is_closed: day.is_closed,
+            }
+        })
+        .collect()
 }
 
 fn load(conn: &Connection) -> Result<Loaded, DromeError> {
@@ -1998,4 +2069,117 @@ fn insert_event_with_uuid(
         ],
     )?;
     Ok(uuid.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    use super::*;
+
+    #[test]
+    fn day_board_snapshot_stays_coherent_during_an_independent_reset() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.sqlite").to_str().unwrap().to_owned();
+        let reader = DromeStore::open(path.clone()).unwrap();
+        let writer = DromeStore::open(path).unwrap();
+        let now = time::instant("2026-07-04", 9, 0, 0);
+        let challenge = writer
+            .create_challenge(NewChallenge {
+                ruleset: RulesetKind::Flexible,
+                start_date: "2026-07-03".into(),
+                length_days: 2,
+                day_cutoff_minutes: 240,
+                waking_start_minutes: 420,
+                waking_end_minutes: 1320,
+                initial_water_goal_ml: 3_785,
+                diet_description: None,
+                current_book: None,
+                created_at: now,
+            })
+            .unwrap();
+        let preset = ContainerPreset {
+            id: "board-bottle".into(),
+            name: "Bottle".into(),
+            ml: 473,
+            sort_order: 0,
+        };
+        writer.update_presets(vec![preset.clone()], now).unwrap();
+        writer.log_water(473, now, None).unwrap();
+        writer
+            .set_extra_enabled(JOB_EXTRA_ID.into(), true, now)
+            .unwrap();
+        writer
+            .log_extra_done(JOB_EXTRA_ID.into(), now, None)
+            .unwrap();
+        writer
+            .backfill_days(
+                vec![BackfilledDay {
+                    date: "2026-07-03".into(),
+                    water: true,
+                    outdoor_workout: true,
+                    second_workout: true,
+                    reading: true,
+                    diet: true,
+                    no_junk: true,
+                    photo: true,
+                    extra_ids: vec![],
+                }],
+                now,
+            )
+            .unwrap();
+
+        let (paused, wait_for_reader) = mpsc::channel();
+        let (reset_done, wait_for_reset) = mpsc::channel();
+        let mut paused = Some(paused);
+        reader
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "events",
+                        ..
+                    }
+                ) {
+                    if let Some(paused) = paused.take() {
+                        if paused.send(()).is_err() || wait_for_reset.recv_timeout(TIMEOUT).is_err()
+                        {
+                            return Authorization::Deny;
+                        }
+                    }
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let board = thread::scope(|scope| {
+            let in_flight = scope.spawn(|| reader.day_board_snapshot(now, true));
+            wait_for_reader.recv_timeout(TIMEOUT).unwrap();
+            // This must commit while the reader still holds its read snapshot.
+            let reset = writer.reset_all_data();
+            reset_done.send(()).unwrap();
+            reset.unwrap();
+            in_flight.join().unwrap().unwrap().unwrap()
+        });
+
+        assert_eq!(board.challenge, challenge);
+        assert_eq!(board.today.day.water_ml, 473);
+        assert_eq!(board.today.water.total_ml, 473);
+        assert_eq!(board.summary.total_water_ml, 473);
+        assert_eq!(board.presets, vec![preset]);
+        assert_eq!(board.extra_undo_dates[JOB_EXTRA_ID], "2026-07-04");
+        let history = board.history.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].date, "2026-07-03");
+        assert!(history[0].core_complete && history[0].is_backfilled);
+        assert_eq!(history[1].date, "2026-07-04");
+        assert!(reader.day_board_snapshot(now, true).unwrap().is_none());
+    }
 }
