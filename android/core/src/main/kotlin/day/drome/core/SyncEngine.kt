@@ -40,7 +40,8 @@ class SyncEngine(
 ) {
     private val gate = Mutex()
 
-    suspend fun syncNow(context: String): Boolean = gate.withLock {
+    /** Signal each committed response before pulling another page, even for settings-only changes. */
+    suspend fun syncNow(context: String, onApplied: () -> Unit = {}): Boolean = gate.withLock {
         val token = tokens.validAccessToken() ?: return@withLock false
         var rounds = 0
         do {
@@ -59,6 +60,7 @@ class SyncEngine(
             if (applied.outcome == SyncOutcome.STALE_RESET) {
                 return@withLock false
             }
+            onApplied()
             rounds++
         } while (response.more && rounds < 20)
         true

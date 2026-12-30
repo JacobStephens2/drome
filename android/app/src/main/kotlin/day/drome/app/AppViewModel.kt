@@ -33,6 +33,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -185,9 +186,7 @@ class AppViewModel internal constructor(
                 return@withLock
             }
             setAccount(session.accountId, replaceSession = true)
-            sync.syncNow("account:${session.accountId}")
-            refreshGroups()
-            mutationQueue.withLock { reload() }
+            syncAndRefresh(session.accountId, signingIn = true)
         }
     }
 
@@ -293,12 +292,38 @@ class AppViewModel internal constructor(
         }
         onLocalDataChanged()
         accountSyncGate.withLock {
-            val accountId = account.current()?.let { session ->
-                runCatching { sync.syncNow("account:${session.accountId}") }
-                account.current()?.accountId
-            }
-            setAccount(accountId)
+            val session = account.current()
+            if (session == null) setAccount(null) else syncAndRefresh(session.accountId, signingIn = false)
         }
+    }
+
+    // Both callers hold accountSyncGate. Keep the network exchange outside mutationQueue.
+    private suspend fun syncAndRefresh(accountId: Long, signingIn: Boolean) {
+        var applied = false
+        val failure = try {
+            sync.syncNow("account:$accountId") { applied = true }
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            error
+        }
+        currentCoroutineContext().ensureActive()
+        setAccount(account.current()?.accountId)
+        if (signingIn && failure == null) refreshGroups()
+
+        // Earlier pages stay committed even when a later exchange fails or hits a reset.
+        if (applied || (signingIn && failure == null)) {
+            try {
+                mutationQueue.withLock { reload(foreground = signingIn) }
+            } finally {
+                if (applied) {
+                    currentCoroutineContext().ensureActive()
+                    onLocalDataChanged()
+                }
+            }
+        }
+        if (signingIn && failure != null) throw failure
     }
 
     private suspend fun publish(result: LogResult, suppressChug: Boolean = false) {
@@ -307,8 +332,8 @@ class AppViewModel internal constructor(
         if (result.dayBecameComplete) _events.emit(AppEvent.DayCompleted(result.dayState.date))
     }
 
-    private suspend fun reload() {
-        _state.value = _state.value.copy(loading = true, error = null)
+    private suspend fun reload(foreground: Boolean = true) {
+        if (foreground) _state.value = _state.value.copy(loading = true, error = null)
         val board = core.dayBoardSnapshot(includeHistory = true)
         setAccount(account.current()?.accountId)
         _state.value = _state.value.copy(
