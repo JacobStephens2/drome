@@ -25,7 +25,7 @@ class SyncEngineTest {
             SyncTransport { _, _ -> error("Signed-out sync must not contact the server") },
             AccessTokenProvider { null },
         )
-        assertFalse(engine.syncNow("account:1"))
+        assertFalse(engine.syncNow("account:1") { error("Nothing was applied") })
     }
 
     @Test fun signedInRoundTripUsesCoreOwnedMerge() = runTest {
@@ -82,8 +82,11 @@ class SyncEngineTest {
             AccessTokenProvider { "token" },
         )
 
-        assertTrue(engine.syncNow(account))
-        assertEquals(listOf("prepare", "exchange", "apply", "prepare", "exchange", "apply"), exchanges)
+        assertTrue(engine.syncNow(account) { exchanges += "committed" })
+        assertEquals(
+            listOf("prepare", "exchange", "apply", "committed", "prepare", "exchange", "apply", "committed"),
+            exchanges,
+        )
         assertEquals(
             listOf(
                 SyncNetworkRequest("mock-device", 10, listOf(push), """{"challenge":{}}"""),
@@ -91,6 +94,26 @@ class SyncEngineTest {
             ),
             requests,
         )
+    }
+
+    @Test fun anAppliedPageIsReportedBeforeTheNextExchangeFails() = runTest {
+        var applied = 0
+        var requests = 0
+        val engine = SyncEngine(
+            MockDromeCore(),
+            SyncTransport { _, _ ->
+                if (++requests == 2) {
+                    assertEquals(1, applied)
+                    error("Interrupted pull")
+                }
+                SyncNetworkResponse(emptyList(), emptyList(), 1, true, "{}", null)
+            },
+            AccessTokenProvider { "token" },
+        )
+
+        val failure = runCatching { engine.syncNow("account:1") { applied++ } }.exceptionOrNull()
+        assertEquals("Interrupted pull", failure?.message)
+        assertEquals(1, applied)
     }
 
     @Test fun staleResponseStopsPullContinuation() = runTest {
@@ -107,7 +130,7 @@ class SyncEngineTest {
             },
             AccessTokenProvider { "token" },
         )
-        assertFalse(engine.syncNow("account:1"))
+        assertFalse(engine.syncNow("account:1") { error("The stale response was discarded") })
         assertEquals(1, calls)
     }
 

@@ -33,6 +33,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -125,7 +126,9 @@ class AppViewModel internal constructor(
     private val _events = MutableSharedFlow<AppEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
-    private val errors = CoroutineExceptionHandler { _, throwable ->
+    private val errors = CoroutineExceptionHandler { _, throwable -> showError(throwable) }
+
+    private fun showError(throwable: Throwable) {
         _state.value = _state.value.copy(loading = false, error = throwable.message ?: "Something went wrong")
     }
 
@@ -185,9 +188,7 @@ class AppViewModel internal constructor(
                 return@withLock
             }
             setAccount(session.accountId, replaceSession = true)
-            sync.syncNow("account:${session.accountId}")
-            refreshGroups()
-            mutationQueue.withLock { reload() }
+            syncAndRefresh(session.accountId, signingIn = true)
         }
     }
 
@@ -293,12 +294,47 @@ class AppViewModel internal constructor(
         }
         onLocalDataChanged()
         accountSyncGate.withLock {
-            val accountId = account.current()?.let { session ->
-                runCatching { sync.syncNow("account:${session.accountId}") }
-                account.current()?.accountId
-            }
-            setAccount(accountId)
+            val session = account.current()
+            if (session == null) setAccount(null) else syncAndRefresh(session.accountId, signingIn = false)
         }
+    }
+
+    // Both callers hold accountSyncGate. Keep the network exchange outside mutationQueue.
+    private suspend fun syncAndRefresh(accountId: Long, signingIn: Boolean) {
+        var applied = false
+        val syncFailure = failureOf {
+            sync.syncNow("account:$accountId") { applied = true }
+        }
+        currentCoroutineContext().ensureActive()
+        setAccount(account.current()?.accountId)
+        val signInFailure = syncFailure.takeIf { signingIn }
+        val signedInNormally = signingIn && syncFailure == null
+        if (signedInNormally) refreshGroups()
+
+        // Publish read failures in order too. A newer edit or refresh can finish during notification.
+        val readFailure = if (applied || signedInNormally) {
+            mutationQueue.withLock {
+                failureOf { reload(foreground = signingIn) }?.also(::showError)
+            }
+        } else null
+        signInFailure?.let(::showError)
+        if (applied) {
+            currentCoroutineContext().ensureActive()
+            val notificationFailure = failureOf { onLocalDataChanged() }
+            if (notificationFailure != null) {
+                val primary = readFailure ?: signInFailure ?: throw notificationFailure
+                primary.addSuppressed(notificationFailure)
+            }
+        }
+    }
+
+    private inline fun failureOf(block: () -> Unit): Exception? = try {
+        block()
+        null
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        error
     }
 
     private suspend fun publish(result: LogResult, suppressChug: Boolean = false) {
@@ -307,8 +343,8 @@ class AppViewModel internal constructor(
         if (result.dayBecameComplete) _events.emit(AppEvent.DayCompleted(result.dayState.date))
     }
 
-    private suspend fun reload() {
-        _state.value = _state.value.copy(loading = true, error = null)
+    private suspend fun reload(foreground: Boolean = true) {
+        if (foreground) _state.value = _state.value.copy(loading = true, error = null)
         val board = core.dayBoardSnapshot(includeHistory = true)
         setAccount(account.current()?.accountId)
         _state.value = _state.value.copy(
