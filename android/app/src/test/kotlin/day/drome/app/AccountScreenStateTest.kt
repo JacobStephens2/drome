@@ -41,11 +41,57 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class AccountScreenStateTest {
+    @Test fun successfulRefreshSupersedesAnEarlierFailedPullRead() {
+        val notifying = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val core = failingPullRead()
+        var changes = 0
+        withModel(store = signedInStore(), core = core, onLocalDataChanged = {
+            if (++changes == 2) {
+                notifying.complete(Unit)
+                release.await()
+            }
+        }) { model ->
+            model.state.first { !it.loading }
+            val edit = model.logWater(200)
+            notifying.await()
+            model.refresh().join()
+            assertNull(model.state.value.error)
+            release.complete(Unit)
+            edit.join()
+            assertNull(model.state.value.error)
+        }
+    }
+
+    @Test fun notificationFailurePreservesTheBoardReadError() {
+        val core = failingPullRead()
+        var changes = 0
+        withModel(store = signedInStore(), core = core, onLocalDataChanged = {
+            if (++changes == 2) error("Widget update failed")
+        }) { model ->
+            model.state.first { !it.loading }
+            model.logWater(200).join()
+            assertEquals("Pull read failed", model.state.value.error)
+        }
+    }
+
+    @Test fun boardReadErrorSurvivesNotificationFailure() {
+        val core = failingPullRead()
+        var changes = 0
+        withModel(store = signedInStore(), core = core, onLocalDataChanged = {
+            if (++changes == 2) error("Widget update failed")
+        }) { model ->
+            model.state.first { !it.loading }
+            model.logWater(200).join()
+            assertEquals(2, changes)
+            assertTrue(model.state.value.error.orEmpty().contains("Pull read failed"))
+        }
+    }
+
     @Test fun settingsOnlyPullAfterWaterLogUpdatesTheBoardAndHistory() {
         val core = SyncFixture { response ->
             assertTrue(response.events.isEmpty())
-            setStartDate("2026-07-04")
-            CoreSyncResult(SyncOutcome.APPLIED, 0u)
+            applyStartDateChange()
         }
         var changes = 0
         withModel(store = signedInStore(), core = core, onLocalDataChanged = { changes++ }) { model ->
@@ -143,10 +189,7 @@ class AccountScreenStateTest {
     }
 
     @Test fun linkingAnAccountReloadsOnceAndNotifiesForTheAppliedBatch() {
-        val core = SyncFixture {
-            setStartDate("2026-07-04")
-            CoreSyncResult(SyncOutcome.APPLIED, 0u)
-        }
+        val core = SyncFixture { applyStartDateChange() }
         var changes = 0
         withModel(core = core, onLocalDataChanged = { changes++ }) { model ->
             model.state.first { !it.loading }
@@ -187,8 +230,7 @@ class AccountScreenStateTest {
         var page = 0
         val core = SyncFixture {
             if (++page == 1) {
-                setStartDate("2026-07-04")
-                CoreSyncResult(SyncOutcome.APPLIED, 0u)
+                applyStartDateChange()
             } else {
                 waiting.complete(Unit)
                 release.await()
@@ -226,8 +268,7 @@ class AccountScreenStateTest {
                 error("Pull read failed")
             }
         }) {
-            setStartDate("2026-07-04")
-            CoreSyncResult(SyncOutcome.APPLIED, 0u)
+            applyStartDateChange()
         }
         var changes = 0
         withModel(store = signedInStore(), core = core, onLocalDataChanged = { changes++ }) { model ->
@@ -255,8 +296,7 @@ class AccountScreenStateTest {
         val core = SyncFixture {
             waiting.complete(Unit)
             release.await()
-            setStartDate("2026-07-04")
-            CoreSyncResult(SyncOutcome.APPLIED, 0u)
+            applyStartDateChange()
         }
         val changes = mutableListOf<Long?>()
         withModel(store = signedInStore(), core = core, onLocalDataChanged = {
@@ -469,6 +509,16 @@ class AccountScreenStateTest {
         } finally {
             Dispatchers.resetMain()
         }
+    }
+
+    private fun failingPullRead() = SyncFixture(beforeRead = { read ->
+        // Initial load and local edit succeed before the post-sync read.
+        if (read == 3) error("Pull read failed")
+    }) { applyStartDateChange() }
+
+    private suspend fun MockDromeCore.applyStartDateChange(): CoreSyncResult {
+        setStartDate("2026-07-04")
+        return CoreSyncResult(SyncOutcome.APPLIED, 0u)
     }
 
     private class SyncFixture(

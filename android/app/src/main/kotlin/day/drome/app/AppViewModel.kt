@@ -126,7 +126,9 @@ class AppViewModel internal constructor(
     private val _events = MutableSharedFlow<AppEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
-    private val errors = CoroutineExceptionHandler { _, throwable ->
+    private val errors = CoroutineExceptionHandler { _, throwable -> showError(throwable) }
+
+    private fun showError(throwable: Throwable) {
         _state.value = _state.value.copy(loading = false, error = throwable.message ?: "Something went wrong")
     }
 
@@ -300,30 +302,39 @@ class AppViewModel internal constructor(
     // Both callers hold accountSyncGate. Keep the network exchange outside mutationQueue.
     private suspend fun syncAndRefresh(accountId: Long, signingIn: Boolean) {
         var applied = false
-        val failure = try {
+        val syncFailure = failureOf {
             sync.syncNow("account:$accountId") { applied = true }
-            null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            error
         }
         currentCoroutineContext().ensureActive()
         setAccount(account.current()?.accountId)
-        if (signingIn && failure == null) refreshGroups()
+        val signInFailure = syncFailure.takeIf { signingIn }
+        val signedInNormally = signingIn && syncFailure == null
+        if (signedInNormally) refreshGroups()
 
-        // Earlier pages stay committed even when a later exchange fails or hits a reset.
-        if (applied || (signingIn && failure == null)) {
-            try {
-                mutationQueue.withLock { reload(foreground = signingIn) }
-            } finally {
-                if (applied) {
-                    currentCoroutineContext().ensureActive()
-                    onLocalDataChanged()
-                }
+        // Publish read failures in order too. A newer edit or refresh can finish during notification.
+        val readFailure = if (applied || signedInNormally) {
+            mutationQueue.withLock {
+                failureOf { reload(foreground = signingIn) }?.also(::showError)
+            }
+        } else null
+        signInFailure?.let(::showError)
+        if (applied) {
+            currentCoroutineContext().ensureActive()
+            val notificationFailure = failureOf { onLocalDataChanged() }
+            if (notificationFailure != null) {
+                val primary = readFailure ?: signInFailure ?: throw notificationFailure
+                primary.addSuppressed(notificationFailure)
             }
         }
-        if (signingIn && failure != null) throw failure
+    }
+
+    private inline fun failureOf(block: () -> Unit): Exception? = try {
+        block()
+        null
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        error
     }
 
     private suspend fun publish(result: LogResult, suppressChug: Boolean = false) {
