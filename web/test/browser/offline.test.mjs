@@ -91,11 +91,22 @@ async function begin(t, root = one) {
       ).catch(async (error) => {
         const state = await browser.eval(async () => {
           const r = await navigator.serviceWorker.getRegistration('/app/')
-          const kept = {}
-          for (const key of await caches.keys()) kept[key] = (await (await caches.open(key)).keys()).length
-          return JSON.stringify({ active: r?.active?.state, installing: r?.installing?.state, waiting: r?.waiting?.state, kept })
+          const look = async () => {
+            const kept = {}
+            for (const key of await caches.keys())
+              kept[key] = (await (await caches.open(key)).keys()).map((request) => new URL(request.url).pathname)
+            return { active: r?.active?.state, installing: r?.installing?.state, waiting: r?.waiting?.state, kept }
+          }
+          const before = await look()
+          const wait = (ms) => new Promise((done) => setTimeout(() => done('no answer'), ms))
+          const asked = await Promise.race([r.update().then(() => 'fine', String), wait(5000)])
+          const worker = r.installing
+          const states = []
+          worker?.addEventListener('statechange', () => states.push(worker.state))
+          await wait(3000)
+          return JSON.stringify({ before, asked, installing: !!worker, states, after: await look() }, null, 1)
         })
-        throw new Error(`version ${note} never took over: ${state}`, { cause: error })
+        throw new Error(`version ${note} never took over: ${state}\nrequests: ${JSON.stringify(site.asked, null, 1)}`, { cause: error })
       }),
     version: () => browser.eval(() => document.querySelector('meta[name=note]')?.content),
   }

@@ -20,8 +20,9 @@ const COMPRESSED = new Set(['.html', '.js', '.css', '.svg', '.json'])
  *  Tests deploy by changing `root` on what this returns, and break things with
  *  `intercept(request, response)`, which returns true when it has answered. */
 export function serve({ root, port = 0, api = null, intercept = null }) {
-  const site = { root, intercept }
+  const site = { root, intercept, asked: [] }
   const server = createServer(async (req, res) => {
+    site.asked.push(`${((performance.now()) / 1000).toFixed(1)} ${req.url} ${req.headers['cache-control'] ?? ''}`)
     if (site.intercept?.(req, res)) return
     const url = new URL(req.url, 'http://localhost')
     if (api && (url.pathname.startsWith('/v1/') || url.pathname === '/healthz')) {
