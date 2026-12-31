@@ -1,0 +1,42 @@
+.settings > .title { margin: var(--s) 0 var(--l); }
+.settings-head { display: flex; align-items: flex-end; justify-content: space-between; }
+.settings-edit { min-height: var(--tap); margin: -14px 0 -4px; padding: 0 var(--m); font-size: 15px; font-weight: 700; color: var(--clay-text); }
+.settings-act, .settings-save { color: var(--clay-text); }
+.settings-act svg { flex: none; }
+.settings-act .value { font-size: 15px; }
+.settings-progress { margin-left: auto; font-weight: 900; }
+.settings .value { text-align: right; }
+.settings-soon { color: var(--ink-60); }
+
+.settings-link { text-decoration: none; color: inherit; }
+.settings-link > span, .settings-extra > span { flex: 1; min-width: 0; }
+.settings-link svg { color: var(--ink-60); flex: none; }
+.settings small { display: block; margin-top: 2px; font-size: 13px; font-weight: 500; color: var(--ink-60); }
+.settings small.stale { color: var(--miss-text); }
+.settings-note { font-size: 13px; font-weight: 500; line-height: 1.45; color: var(--ink-60); }
+.settings-reset { color: var(--miss-text); }
+.settings-extra { cursor: pointer; }
+
+/* Fields sit in the row itself, as in the iPhone's Settings. */
+.settings-field { flex: 1; min-width: 0; min-height: var(--tap); margin: -8px 0; padding: 0 var(--s); border: 0; border-radius: 8px; background: transparent; font-size: 16px; font-weight: 600; appearance: none; }
+.settings-field:first-child { margin-left: calc(-1 * var(--s)); }
+.settings-field:focus { outline: 2px solid var(--oasis); outline-offset: 0; }
+.settings-field:hover { background: var(--ink-05); }
+.settings-field::placeholder { color: var(--ink-60); opacity: 1; }
+textarea.settings-field { resize: none; padding: 10px var(--s); line-height: 1.35; field-sizing: content; max-height: 8em; }
+.settings-oz { flex: 0 0 72px; text-align: right; }
+.settings-goal, .settings-preset, .settings-text { gap: var(--xs); }
+.settings-goal label { flex: 1; }
+.settings-unit { color: var(--ink-60); }
+.settings-save { min-height: var(--tap); min-width: var(--tap); margin: -8px -8px -8px 0; padding: 0 var(--s); font-weight: 900; font-size: 17px; }
+
+.settings-pick select { margin: -8px -8px -8px auto; min-height: var(--tap); padding: 0 var(--s); border: 0; border-radius: 8px; background: transparent; font-weight: 600; color: var(--clay-text); text-align: right; cursor: pointer; }
+.settings-pick option { color: var(--ink); background: var(--raised); }
+
+.settings-arrange { gap: 0; padding: 2px var(--xs); }
+.settings-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-arrange .settings-unit { margin: 0 var(--s); }
+.settings-remove { color: var(--miss-text); }
+.settings-up svg { transform: rotate(-90deg); }
+.settings-down svg { transform: rotate(90deg); }
+.settings-up, .settings-down { color: var(--clay-text); }

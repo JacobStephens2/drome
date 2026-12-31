@@ -131,3 +131,65 @@ test('killed at any moment, every reported log survives', async () => {
     }),
   )
 })
+
+test('storage that fails once at the start, or for good, never hides the days', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  await page.evaluate(() => store.write((c) => c.log_water({ ml: 700, now: at(0, 1) })).then(() => undefined))
+  const outcomes = await page.evaluate(async () => {
+    const real = IDBFactory.prototype.open
+    let failing = 1
+    IDBFactory.prototype.open = function (...args) {
+      if (failing-- > 0) throw new DOMException('not now', 'UnknownError')
+      return real.apply(this, args)
+    }
+    await window.open_(true)
+    const once = [store.durable, store.read.day_state({ now: at(0, 0), date: '2026-06-21' }).water_ml]
+    failing = Infinity
+    const forGood = await window.open_(true).then(() => 'opened empty', () => 'refused')
+    const newcomer = (await window.open_(false)).durable
+    IDBFactory.prototype.open = real
+    return { once, forGood, newcomer }
+  })
+  assert.deepEqual(outcomes, { once: [true, 700], forGood: 'refused', newcomer: false })
+  await context.close()
+})
+
+test('a save whose answer is lost is neither lost nor saved twice', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  const got = await page.evaluate(async () => {
+    const begin = IDBDatabase.prototype.transaction
+    // It commits, but the page only hears that the connection closed.
+    let deaf = 1
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = begin.apply(this, args)
+      if (args[1] !== 'readwrite' || deaf-- <= 0) return tx
+      let heard
+      Object.defineProperty(tx, 'oncomplete', { set: (f) => (heard = f), get: () => heard })
+      tx.addEventListener('complete', () => this.dispatchEvent(new Event('close')))
+      return tx
+    }
+    const first = await store.write((c) => c.log_water({ ml: 300, now: at(0, 1) }))
+    // The connection goes before anything is written.
+    IDBDatabase.prototype.transaction = begin
+    const second = store.write((c) => c.log_water({ ml: 40, now: at(0, 2) }))
+    await Promise.resolve()
+    const closed = IDBDatabase.prototype.transaction
+    let cut = 1
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = closed.apply(this, args)
+      if (args[1] === 'readwrite' && cut-- > 0) queueMicrotask(() => tx.abort())
+      return tx
+    }
+    const { event_uuid } = await second
+    IDBDatabase.prototype.transaction = closed
+    const log = store.read.water_log({ now: at(0, 3), date: '2026-06-21' })
+    return { uuids: [first.event_uuid, event_uuid], log: log.map((e) => [e.event_uuid, e.ml]) }
+  })
+  assert.deepEqual(got.log.sort((a, b) => b[1] - a[1]), [[got.uuids[0], 300], [got.uuids[1], 40]])
+  assert.equal(await total(page), 340)
+  await context.close()
+})

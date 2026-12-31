@@ -1,0 +1,45 @@
+.workout-lead { margin-top: var(--xs); }
+.workout-label { margin: var(--l) 0 var(--s); }
+.workout-card { background: var(--ink-06); border-radius: 14px; padding: var(--s) var(--m); }
+.workout-name { display: block; font-size: 16px; font-weight: 800; }
+
+.workout-slots { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s); margin-top: var(--m); }
+.workout-slot {
+  display: flex; flex-direction: column; gap: var(--s); padding: var(--m); border-radius: 14px;
+  background: var(--ink-06); text-align: left; transition: background 0.2s, transform 0.12s var(--snappy);
+}
+.workout-slot:active:not(:disabled) { transform: scale(0.98); }
+.workout-slot.done { background: color-mix(in srgb, var(--done) 14%, transparent); }
+.workout-slot:disabled { opacity: 1; }
+.workout-slot-top { display: flex; justify-content: space-between; color: var(--ink-60); }
+.workout-slot.done .workout-slot-top, .workout-slot.done .workout-slot-status { color: var(--done-text); }
+.workout-slot-title { font-size: 15px; font-weight: 800; letter-spacing: -0.2px; line-height: 1.25; flex: 1; }
+.workout-slot-status { font-size: 11px; font-weight: 800; letter-spacing: 0.6px; text-transform: uppercase; color: var(--ink-60); }
+
+.workout-duration { display: flex; align-items: center; gap: var(--s); }
+.workout-duration .workout-name { flex: 1; }
+.workout-step { width: var(--tap); height: var(--tap); border-radius: 50%; background: var(--ink-10); display: grid; place-items: center; flex: none; }
+.workout-step:disabled { opacity: 0.35; }
+.workout-minutes { min-width: 84px; text-align: center; font-size: 13px; font-weight: 700; color: var(--ink-60); }
+.workout-minutes b { font-size: 28px; font-weight: 900; letter-spacing: -0.5px; color: var(--ink); }
+
+.workout-outdoor { display: flex; align-items: center; gap: var(--m); min-height: 64px; color: var(--ink-60); cursor: pointer; transition: background 0.2s; }
+.workout-outdoor .grow { flex: 1; }
+.workout-outdoor .workout-name { font-size: 17px; color: var(--ink); }
+.workout-outdoor.on { background: color-mix(in srgb, var(--camel) 16%, transparent); color: var(--camel-text); }
+.workout-outdoor .switch:checked { background: var(--camel); }
+.workout-hint { display: block; font-size: 13px; font-weight: 600; color: var(--ink-60); }
+
+.workout-note { border: 0; width: 100%; min-height: 52px; font-size: 16px; font-weight: 500; appearance: none; }
+.workout-note::placeholder { color: var(--ink-60); opacity: 1; }
+.workout-log { min-height: 60px; font-size: 19px; font-weight: 900; letter-spacing: -0.3px; border-radius: 16px; margin-top: var(--xs); }
+
+.workout-none { min-height: var(--tap); display: grid; place-items: center; font-size: 14px; font-weight: 600; color: var(--ink-60); }
+.workout-row { display: flex; align-items: center; gap: var(--s); min-height: 60px; padding-right: var(--s); }
+.workout-row .grow { flex: 1; min-width: 0; }
+.workout-row-min { min-width: 72px; font-size: 13px; font-weight: 700; color: var(--ink-60); }
+.workout-row-min b { font-size: 24px; font-weight: 900; letter-spacing: -0.5px; color: var(--ink); }
+.workout-row-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; font-weight: 500; color: var(--ink-75); margin-top: 3px; }
+.workout-row .icon-btn { color: var(--clay-text); }
+.workout-badge { display: inline-flex; align-items: center; gap: 4px; padding: 3px var(--s); border-radius: 999px; font-size: 11px; font-weight: 800; letter-spacing: 0.8px; text-transform: uppercase; color: var(--camel-text); background: color-mix(in srgb, var(--camel) 16%, transparent); }
+.workout-later { text-align: center; font-size: 12px; font-weight: 500; color: var(--ink-60); margin-top: var(--l); }

@@ -7,14 +7,19 @@ import type { ShareCardData } from './core/types'
 import { flOz } from './core/types'
 import * as model from './model'
 import { conflictNotice, onForeground } from './net/account'
-import { dismissNudge, myGroups, receivedNudges } from './net/groups'
+import { dismissNudge, inAnyGroup, receivedNudges } from './net/groups'
+import { AccountSheetHost } from './views/Account'
+import { takeWaterShortcut } from './route'
 import { Icon, type IconName } from './ui/Icon'
 import { Dialog } from './ui/Sheet'
 import { CompletionMoment, WeeklyMoment } from './views/CompletionMoment'
 import { DayBoard } from './views/DayBoard'
 import { DayEditSheet } from './views/DayEditSheet'
-import { GroupsView } from './views/Groups'
+import { GroupsHost, GroupsView } from './views/Groups'
 import { HistoryView } from './views/History'
+import { InstallAfterFirstDay } from './views/Install'
+import { AccountAlert, KeepSafeHost, KeepSafeOffer, NoticeToast, offering } from './views/KeepSafe'
+import { PassReturnHost, resumePass } from './views/Pass'
 import { PhotoSheet } from './views/Photo'
 import { ReadingSheet } from './views/Reading'
 import { SettingsView } from './views/Settings'
@@ -50,7 +55,7 @@ const TABS: { id: Tab; label: string; icon: IconName }[] = [
 ]
 
 export function App() {
-  const inGroup = myGroups.value.length > 0
+  const inGroup = inAnyGroup.value
   const current = tab.value === 'groups' && !inGroup ? 'today' : tab.value
 
   // Days roll over and other tabs log while this one is in the background.
@@ -69,6 +74,23 @@ export function App() {
     }
   }, [])
 
+  // Back from paying for the group: straight to that group.
+  useEffect(() => {
+    if (resumePass()) tab.value = 'groups'
+  }, [])
+
+  // Long-pressing the Home Screen icon offers Water, also while Drome is open.
+  useEffect(() => {
+    const water = () => {
+      if (!takeWaterShortcut() || model.startsInDays.value > 0 || model.isOver.value) return
+      tab.value = 'today'
+      sheet.value = { name: 'water' }
+    }
+    water()
+    addEventListener('hashchange', water)
+    return () => removeEventListener('hashchange', water)
+  }, [])
+
   // A completing log can land while its sheet is up. The moment takes over.
   const completion = model.pendingCompletion.value
   useEffect(() => {
@@ -79,7 +101,13 @@ export function App() {
   return (
     <>
       <main class="screen" id="main">
-        {current === 'today' && <DayBoard />}
+        {current === 'today' && (
+          <>
+            <DayBoard />
+            <KeepSafeOffer />
+            {!offering.value && <InstallAfterFirstDay />}
+          </>
+        )}
         {current === 'history' && <HistoryView />}
         {current === 'groups' && <GroupsView />}
         {current === 'settings' && <SettingsView />}
@@ -101,6 +129,10 @@ export function App() {
         </div>
       </nav>
       <TodaySheets />
+      <AccountSheetHost />
+      <GroupsHost />
+      <KeepSafeHost />
+      <PassReturnHost />
       {completion ? (
         <CompletionMoment {...completion} onDismiss={() => (model.pendingCompletion.value = null)} />
       ) : (
@@ -146,11 +178,12 @@ export function Alerts() {
     )
   const chug = model.pendingChug.value
   if (chug) {
-    const limit = Math.round(flOz(chug.threshold_ml))
+    const oz = (ml: number) => Math.round(flOz(ml))
+    const limit = oz(chug.threshold_ml)
     return (
       <Dialog
         title={`Over ${limit} oz in an hour`}
-        message={`That would put you past about ${limit} oz within an hour. Kidneys process roughly 27–34 oz an hour — it counts just the same in a while.`}
+        message={`You’ve logged ${oz(chug.trailing_60min_ml)} oz in the last hour; ${oz(chug.add_ml)} oz more puts you past about ${limit} oz within an hour. Kidneys process roughly 27–34 oz an hour — it counts just the same in a while.`}
         actions={[
           { label: 'Log anyway', run: () => void model.confirmPendingWater() },
           { label: 'Wait', run: model.cancelPendingWater, kind: 'primary' },
@@ -166,13 +199,14 @@ export function Alerts() {
         actions={[{ label: 'OK', run: () => (conflictNotice.value = false), kind: 'primary' }]}
       />
     )
-  return null
+  return <AccountAlert />
 }
 
 /** Quiet and dismissible, and never over a celebration. */
 function NudgeBanner() {
   const nudge = receivedNudges.value[0]
-  if (!nudge || model.pendingCompletion.value || model.pendingWeekly.value) return null
+  if (model.pendingCompletion.value || model.pendingWeekly.value) return null
+  if (!nudge) return <NoticeToast />
   return (
     <div class="nudge" role="status">
       <div class="grow">

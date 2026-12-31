@@ -1,0 +1,14 @@
+.join { display: flex; flex-direction: column; gap: 12px; min-height: 100dvh; padding-bottom: calc(var(--l) + env(safe-area-inset-bottom)); }
+.join-jerome { width: min(116px, 18dvh); margin: 0 auto; flex: none; }
+.join .title { text-align: center; text-wrap: balance; }
+.join-lead { font-size: 17px; text-align: center; text-wrap: balance; }
+/* The answer from the server must not move the button under a thumb. */
+.join-who { min-height: 48px; }
+.join-what { color: var(--ink-75); text-align: center; text-wrap: pretty; font-size: 15px; }
+.join-start { font-weight: 600; font-size: 15px; padding: 10px var(--m); }
+.join form { margin-top: var(--s); }
+.join form .btn { min-height: 54px; }
+.join-problem { color: var(--miss-text); font-size: 13px; font-weight: 600; }
+.join-problem:empty { display: none; }
+.join-sees { text-align: center; text-wrap: balance; }
+@media (min-width: 700px) { .join { max-width: 480px; justify-content: center; } }

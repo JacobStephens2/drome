@@ -4,4 +4,4 @@ export class Core {
   image(): Uint8Array
   free(): void
 }
-export default function init(options: { module_or_path: BufferSource }): Promise<unknown>
+export default function init(options: { module_or_path: BufferSource | Response }): Promise<unknown>

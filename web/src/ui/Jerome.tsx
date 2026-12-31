@@ -1,79 +1,102 @@
 // Jerome the camel, from ios/Drome/Views/CamelView.swift: the drawing's own
 // outline and eye over two gentle waves, filling bottom-up. `celebrating` adds
 // a small satisfied bounce, never confetti.
+//
+// The waves and the bounce are CSS animations of `transform`, so the graphics
+// chip keeps them smooth while a cheap phone's processor is busy. Script runs
+// only while the water level itself is moving.
 
-import { useEffect, useRef } from 'preact/hooks'
+import { useLayoutEffect, useRef } from 'preact/hooks'
+import { springAt, still, type Spring } from './spring'
+import './Jerome.css'
 
 const W = 248
 const H = 280
 const TAU = Math.PI * 2
+const WAVELENGTH = W / 1.4
+/** One wavelength wider than Jerome, so it can flow by one and start again. */
+const LENGTH = W + WAVELENGTH
+/** Room above the water line for the crests. */
+const CREST = 7
 
-function wavePath(level: number, phase: number, amplitudeScale: number, nudge: number): string {
-  const l = Math.min(1, Math.max(0, level + (level > 0 ? nudge : 0)))
-  if (l <= 0) return ''
-  const surface = H - H * l
-  const taper = Math.min(1, Math.min(l, 1 - l) * 10)
-  const amplitude = H * 0.022 * amplitudeScale * taper
-  const wavelength = W / 1.4
-  let d = ''
-  for (let x = 0; x <= W; x += W / 40) {
-    const y = surface + Math.sin((x / wavelength) * TAU + phase) * amplitude
-    d += `${d ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(2)}`
+/** `.snappy(duration: 0.6)` */
+const LEVEL_SPRING: Spring = { response: 0.6, damping: 0.85 }
+
+const LAYERS = [
+  { name: 'back', phase: Math.PI / 1.6, amplitude: 0.7, nudge: 0.014 },
+  { name: 'front', phase: 0, amplitude: 1, nudge: 0 },
+]
+
+/** Calm near empty and near full, so a crest never pokes past the drawing. */
+const taper = (level: number) => Math.min(1, Math.min(level, 1 - level) * 10)
+
+function wavePath(phase: number, amplitude: number): string {
+  let d = `M0 ${H}`
+  for (let i = 0; i <= 96; i++) {
+    const x = (LENGTH * i) / 96
+    d += `L${x.toFixed(1)} ${(Math.sin((x / WAVELENGTH) * TAU + phase) * amplitude).toFixed(2)}`
   }
-  return `${d}L${W} ${H}L0 ${H}Z`
+  return `${d}L${LENGTH} ${H}Z`
 }
-
-const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 
 export function Jerome(props: { fill: number; celebrating?: boolean; class?: string; decorative?: boolean }) {
   const target = Math.min(1, Math.max(0, props.fill || 0))
-  const celebrating = !!props.celebrating
-  const root = useRef<HTMLDivElement>(null)
-  const back = useRef<SVGPathElement>(null)
-  const front = useRef<SVGPathElement>(null)
-  const shown = useRef(target)
+  const water = useRef<HTMLDivElement>(null)
+  /** Where the level was heading, and how it was moving, at `at`. */
+  const motion = useRef({ target, off: 0, speed: 0, at: 0 })
 
-  useEffect(() => {
-    const draw = (t: number) => {
-      back.current?.setAttribute('d', wavePath(shown.current, t * 1.1 + Math.PI / 1.6, 0.7, 0.014))
-      front.current?.setAttribute('d', wavePath(shown.current, t * 1.5, 1, 0))
-      const wiggle = celebrating ? Math.sin(t * 4.5) : 0
-      if (root.current)
-        root.current.style.transform = celebrating
-          ? `translateY(${-Math.abs(wiggle) * 3}px) rotate(${wiggle * 2}deg)`
-          : ''
+  useLayoutEffect(() => {
+    const m = motion.current
+    const layers = [...water.current!.children] as HTMLElement[]
+    const drawn = layers.map(() => -1)
+    const draw = (level: number) =>
+      LAYERS.forEach((layer, i) => {
+        const l = level > 0 ? Math.min(1, level + layer.nudge) : 0
+        const style = layers[i]!.style
+        style.visibility = l > 0 ? '' : 'hidden'
+        style.transform = `translateY(${((1 - l) * 100).toFixed(3)}%)`
+        const amplitude = Math.round(H * 0.022 * layer.amplitude * taper(l) * 20) / 20
+        if (amplitude === drawn[i]) return
+        drawn[i] = amplitude
+        layers[i]!.querySelector('path')!.setAttribute('d', wavePath(layer.phase, amplitude))
+      })
+
+    const now = performance.now()
+    if (m.target !== target) {
+      // Keep the speed it already has: under a finger the target moves often.
+      const [off, speed] = springAt(LEVEL_SPRING, m.off, m.speed, (now - m.at) / 1000)
+      motion.current = { target, off: m.target + off - target, speed, at: now }
     }
-    if (still()) {
-      shown.current = target
-      draw(0)
-      return
-    }
-    const from = shown.current
-    const began = performance.now()
+    if (still()) motion.current = { target, off: 0, speed: 0, at: now }
+
     let frame = 0
-    const step = (ms: number) => {
-      const p = Math.min(1, (ms - began) / 600)
-      shown.current = from + (target - from) * (1 - (1 - p) ** 3)
-      draw(ms / 1000)
-      // Nothing moves on an empty or a full Jerome: let the phone rest.
-      if (p < 1 || celebrating || (target > 0 && target < 1)) frame = requestAnimationFrame(step)
+    const step = () => {
+      const { off, speed, at } = motion.current
+      const [left, v] = springAt(LEVEL_SPRING, off, speed, (performance.now() - at) / 1000)
+      if (Math.abs(left) < 0.0005 && Math.abs(v) < 0.005) return draw(target)
+      draw(Math.min(1, Math.max(0, target + left)))
+      frame = requestAnimationFrame(step)
     }
-    frame = requestAnimationFrame(step)
+    step()
     return () => cancelAnimationFrame(frame)
-  }, [target, celebrating])
+  }, [target])
 
-  const label = `Jerome the camel, ${Math.round(target * 100)} percent full of water`
   return (
     <div
-      ref={root}
-      class={`jerome ${props.class ?? ''}`}
-      style={{ transformOrigin: 'bottom' }}
-      {...(props.decorative ? { 'aria-hidden': true } : { role: 'img', 'aria-label': label })}
+      class={`jerome ${props.celebrating ? 'glad' : ''} ${props.class ?? ''}`}
+      {...(props.decorative
+        ? { 'aria-hidden': true }
+        : { role: 'img', 'aria-label': `Jerome the camel, ${Math.round(target * 100)} percent full of water` })}
     >
-      <svg class="fill" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
-        <path ref={back} class="wave" opacity="0.45" d={wavePath(shown.current, Math.PI / 1.6, 0.7, 0.014)} />
-        <path ref={front} class="wave" d={wavePath(shown.current, 0, 1, 0)} />
-      </svg>
+      <div ref={water} class={`fill ${target > 0 && target < 1 ? 'flowing' : ''}`}>
+        {LAYERS.map((layer) => (
+          <div key={layer.name} class={`jerome-water ${layer.name}`}>
+            <svg viewBox={`0 ${-CREST} ${LENGTH} ${H + CREST}`} preserveAspectRatio="none">
+              <path />
+            </svg>
+          </div>
+        ))}
+      </div>
       <div class="trace" />
       <div class="eye" />
     </div>

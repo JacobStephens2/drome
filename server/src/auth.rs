@@ -782,6 +782,8 @@ struct GuestRecoverResponse {
     #[serde(flatten)]
     session: AuthResponse,
     guest_key: String,
+    /// The address this person added, so the app can show how they sign in.
+    email: Option<String>,
 }
 
 fn valid_guest_key(key: &str) -> bool {
@@ -858,19 +860,29 @@ pub async fn guest_recover(
     let session = if valid_guest_key(&cookie) {
         let conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
         match identity_owner(&conn, &guest_identity(&cookie))? {
-            Some(account_id) => Some(issue_session(&conn, account_id, now)?),
+            Some(account_id) => {
+                let email: Option<String> = conn
+                    .query_row(
+                        "SELECT email FROM account WHERE id = ?1",
+                        params![account_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(ApiError::internal)?;
+                Some((issue_session(&conn, account_id, now)?, email))
+            }
             None => None,
         }
     } else {
         None
     };
     match session {
-        Some(session) => guest_response(
+        Some((session, email)) => guest_response(
             // Starts the cookie's 400 days again.
             guest_cookie(&state, Some(&cookie)),
             Json(GuestRecoverResponse {
                 session,
                 guest_key: cookie,
+                email,
             })
             .into_response(),
         ),

@@ -1,0 +1,4 @@
+.startday { padding-top: var(--s); }
+.startday-row { display: flex; align-items: center; gap: var(--s); font-size: 17px; font-weight: 600; }
+.startday-row .field { width: 76px; margin-left: auto; text-align: center; }
+.startday-of { color: var(--ink-60); }

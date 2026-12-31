@@ -7,10 +7,14 @@ import { boot, phase, rememberStarted, startedBefore } from './boot'
 import * as model from './model'
 import { startAccount } from './net/account'
 import { registerOffline } from './offline'
+import { pretendServer } from './preview'
 import { clearInvite, takeInvite } from './route'
 import { Jerome } from './ui/Jerome'
 import { JoinView } from './views/Join'
 import { OnboardingView } from './views/Onboarding'
+
+declare const __PREVIEW__: boolean
+if (__PREVIEW__) pretendServer()
 
 const invite = signal(takeInvite())
 
@@ -26,8 +30,8 @@ function Root() {
   if (invite.value) return <><JoinView code={invite.value} onDone={finishInvite} /><Alerts /></>
   if (now.at === 'ready') {
     const started = model.challenge.value !== null
-    rememberStarted(started)
-    return started ? <App /> : <><OnboardingView /><Alerts /></>
+    rememberStarted(started && model.storageWorks.value)
+    return started && !model.startingNext.value ? <App /> : <><OnboardingView /><Alerts /></>
   }
   // Not loaded yet. Someone new can already fill in the first screen.
   if (!startedBefore) return <OnboardingView />

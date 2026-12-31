@@ -350,6 +350,7 @@ async fn the_cookie_brings_the_account_back_and_can_be_forgotten() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["guest_key"], json!(KEY_A));
     assert_eq!(body["account_id"], created["account_id"]);
+    assert_eq!(body["email"], Value::Null);
     assert!(set_cookie(&headers).contains("Max-Age=34560000"), "renewed");
     let token = body["access_token"].as_str().unwrap();
     let (status, _) = get(&srv.app, "/v1/entitlement", Some(token)).await;
@@ -1446,4 +1447,23 @@ async fn nothing_is_sold_or_opened_by_default() {
     let (status, body) = post(&app, &uri, Some(&organizer), Value::Null).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "pass_not_needed");
+}
+
+/// Evening in New York is already tomorrow in UTC. A friend who has started
+/// but not logged anything must not look a day ahead of their own board.
+#[tokio::test]
+async fn a_friend_without_a_log_yet_is_on_their_own_day() {
+    let evening = at("2026-07-04", 21, 0);
+    let srv = common::test_server_with_clock(true, evening.epoch_secs + 600);
+    let token = guest(&srv.app, 1).await;
+    let (group, _) = create_group(&srv.app, &token).await;
+    let client = new_client();
+    client
+        .store
+        .create_challenge(challenge_cfg("2026-07-04", evening))
+        .expect("start");
+    sync(&srv.app, &token, &client.store).await;
+
+    let (_, body) = get(&srv.app, &format!("/v1/groups/{group}"), Some(&token)).await;
+    assert_eq!(body["members"][0]["day_index"], json!(1));
 }

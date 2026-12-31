@@ -55,10 +55,13 @@ export async function boot(): Promise<void> {
     return
   }
   try {
-    const store = await Store.open()
+    const store = await Store.open(startedBefore)
     if (__PREVIEW__) {
       const demo = /^#demo(?:=(\d+))?$/.exec(location.hash)
       if (demo) await (await import('./demo')).seedDemo(store, Number(demo[1] ?? 14))
+      // `#new` and an invite start from nothing, whatever the last try left.
+      if (/^#(new$|join=)/.test(location.hash)) await store.write((call) => call.reset_all_data())
+      history.replaceState(null, '', location.pathname)
     }
     attachStore(store)
     phase.value = { at: 'ready' }

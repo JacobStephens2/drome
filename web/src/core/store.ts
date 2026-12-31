@@ -21,6 +21,14 @@ interface ImageRecord {
   bytes: Uint8Array
   /** UTC day it was written, for keeping one earlier image per day. */
   day: string
+  /** The last few changes by name, so a retry can tell that one had landed. */
+  writes?: string[]
+}
+
+/** One change across its attempts. `value` is what it returned when it ran. */
+interface Pending {
+  id: string
+  value?: { is: unknown }
 }
 
 export interface PhotoChange {
@@ -55,8 +63,17 @@ export class SaveError extends Error {
 /** Both the current image and the earlier one refuse to open. */
 export class DamagedStoreError extends Error {}
 
+/** Longer than any honest save. Safari can leave a request unanswered for good
+ *  after the phone wakes; waiting on would freeze every later log. */
+const PATIENCE_MS = 12_000
+
+const giveUp = () => new DOMException('storage did not answer', 'TimeoutError')
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const landed = (saved: ImageRecord | undefined, id: string) => saved?.writes?.includes(id) ?? false
+
 const settled = <T>(request: IDBRequest<T>) =>
   new Promise<T>((resolve, reject) => {
+    setTimeout(() => reject(giveUp()), PATIENCE_MS)
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
   })
@@ -93,13 +110,22 @@ export class Store {
     }
   }
 
-  static async open(): Promise<Store> {
-    let idb: IDBDatabase
-    try {
-      idb = await openDatabase()
-    } catch (error) {
-      console.warn('no storage', error)
-      return new Store(null, new Core(null), 0)
+  /** `expectDays`: this browser has held a challenge. Then storage that will
+   *  not open is an error, never an empty app that forgets what is logged. */
+  static async open(expectDays = false): Promise<Store> {
+    let idb: IDBDatabase | undefined
+    for (let attempt = 1; !idb; attempt++) {
+      try {
+        idb = await openDatabase()
+      } catch (error) {
+        if (attempt < 4 && typeof indexedDB !== 'undefined') {
+          await pause(100 * attempt)
+          continue
+        }
+        if (expectDays) throw error
+        console.warn('no storage', error)
+        return new Store(null, new Core(null), 0)
+      }
     }
     const tx = idb.transaction(KV, 'readonly')
     const [current, previous] = await Promise.all([
@@ -137,36 +163,55 @@ export class Store {
   }
 
   async #write<R>(change: (call: Calls) => R, options: WriteOptions): Promise<R> {
-    if (!this.#idb) return change(this.#core.call)
+    if (!this.#idb) {
+      const result = change(this.#core.call)
+      for (const [key, setting] of Object.entries(options.kv ?? {})) this.#memory.set(key, setting)
+      return result
+    }
+    const pending: Pending = { id: crypto.randomUUID() }
     for (let attempt = 1; ; attempt++) {
       try {
-        const result = await this.#attempt(change, options)
+        const result = await this.#attempt(change, options, pending)
         this.#channel?.postMessage(this.#rev)
         return result
       } catch (error) {
         // The core said no: its own transaction rolled back, nothing to retry.
         if (error instanceof CoreError) throw error
         // A phone can cut the storage connection when the app goes to the
-        // background. Whatever the memory copy holds now was not saved, so
-        // start again from what is on disk.
+        // background. Start again from what is on disk, which may already
+        // hold this change if the connection was cut just after it landed.
         try {
-          this.#idb.close()
+          this.#idb?.close()
         } catch {}
-        if (attempt === 3) {
-          await this.#reopen().catch(() => undefined)
-          throw new SaveError(error)
+        if (attempt < 3) await pause(60 * attempt)
+        const saved = await this.#reopen().catch(() => undefined)
+        if (pending.value && landed(saved, pending.id)) {
+          this.#channel?.postMessage(this.#rev)
+          return pending.value.is as R
         }
-        await new Promise((r) => setTimeout(r, 60 * attempt))
-        await this.#reopen().catch(() => undefined)
+        if (attempt === 3) throw new SaveError(error)
       }
     }
   }
 
-  #attempt<R>(change: (call: Calls) => R, options: WriteOptions): Promise<R> {
+  #attempt<R>(change: (call: Calls) => R, options: WriteOptions, pending: Pending): Promise<R> {
     return new Promise<R>((resolve, reject) => {
-      const tx = this.#idb!.transaction([KV, PHOTOS], 'readwrite', { durability: 'strict' })
+      const idb = this.#idb!
+      const tx = idb.transaction([KV, PHOTOS], 'readwrite', { durability: 'strict' })
+      // Stops this attempt for certain before another one may start.
+      const stop = () => {
+        try {
+          tx.abort()
+        } catch {}
+        reject(giveUp())
+      }
+      const timer = setTimeout(stop, PATIENCE_MS)
+      idb.addEventListener('close', stop, { once: true })
+      const over = () => {
+        clearTimeout(timer)
+        idb.removeEventListener('close', stop)
+      }
       const kv = tx.objectStore(KV)
-      let outcome: { value: R } | null = null
       let refusal: unknown = null
       let nextRev = 0
 
@@ -176,10 +221,11 @@ export class Store {
           const saved = lookup.result
           this.#adopt(saved)
           const value = change(this.#core.call)
+          pending.value = { is: value }
           nextRev = this.#rev + 1
           const day = utcDay()
           if (saved && saved.day !== day) kv.put(saved, PREVIOUS)
-          const record: ImageRecord = { rev: nextRev, bytes: this.#core.image(), day }
+          const record: ImageRecord = { rev: nextRev, bytes: this.#core.image(), day, writes: [pending.id, ...(saved?.writes ?? [])].slice(0, 8) }
           kv.put(record, IMAGE)
           for (const [key, setting] of Object.entries(options.kv ?? {})) {
             if (setting === undefined) kv.delete(key)
@@ -192,17 +238,18 @@ export class Store {
             for (const ref of photos.remove ?? []) store.delete(ref)
             for (const { ref, bytes, type } of photos.put ?? []) store.put({ bytes, type }, ref)
           }
-          outcome = { value }
         } catch (error) {
           refusal = error
           tx.abort()
         }
       }
       tx.oncomplete = () => {
+        over()
         this.#rev = nextRev
-        resolve(outcome!.value)
+        resolve(pending.value!.is as R)
       }
       tx.onabort = () => {
+        over()
         // Calls that ran before the failure are in memory but not on disk.
         // Forget them: the next read must show what is saved. (If even the
         // lookup failed, nothing ran and the memory copy is still right.)
@@ -234,10 +281,12 @@ export class Store {
     }
   }
 
-  async #reopen(): Promise<void> {
+  async #reopen(): Promise<ImageRecord | undefined> {
     this.#idb = await openDatabase()
     const tx = this.#idb.transaction(KV, 'readonly')
-    this.#replace(await settled<ImageRecord | undefined>(tx.objectStore(KV).get(IMAGE)))
+    const saved = await settled<ImageRecord | undefined>(tx.objectStore(KV).get(IMAGE))
+    this.#replace(saved)
+    return saved
   }
 
   /** Picks up what another tab saved. Call when the page comes back into view. */
@@ -309,12 +358,18 @@ export class Store {
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION)
+    let late = false
+    setTimeout(() => {
+      late = true
+      reject(giveUp())
+    }, PATIENCE_MS)
     request.onupgradeneeded = () => {
       request.result.createObjectStore(KV)
       request.result.createObjectStore(PHOTOS)
     }
     request.onsuccess = () => {
       const db = request.result
+      if (late) return db.close()
       // A newer version of the app in another tab needs to upgrade.
       db.onversionchange = () => db.close()
       resolve(db)

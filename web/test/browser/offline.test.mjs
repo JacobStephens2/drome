@@ -1,0 +1,227 @@
+// Drome with no connection, and what a deploy does to people who are using it.
+// Real builds, the real service worker, and a server that really goes away.
+//
+//   BROWSER=firefox node --test test/browser/offline.test.mjs   (or webkit)
+//   DRIVER=/path/to/drive.cjs uses another way to launch a browser: the few
+//   calls `launch` below returns.
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { serve } from '../../serve.mjs'
+import * as playwright from './playwright.mjs'
+
+const web = join(dirname(fileURLToPath(import.meta.url)), '../..')
+const dir = mkdtempSync(join(tmpdir(), 'drome-offline-'))
+const engine = process.env.BROWSER ?? 'chromium'
+const [one, two] = [join(dir, 'one'), join(dir, 'two')]
+
+const launch = process.env.DRIVER
+  ? createRequire(import.meta.url)(process.env.DRIVER).launch
+  : async (name) => {
+      const browser = await playwright[name].launch()
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 } })
+      const page = await context.newPage()
+      page.setDefaultTimeout(8000)
+      const run = (fn, ...args) => page.evaluate(`(${fn})(...${JSON.stringify(args)})`)
+      return {
+        goto: (url) => page.goto(url, { waitUntil: 'commit' }),
+        eval: run,
+        async waitFor(fn, { args = [] } = {}) {
+          for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 40)))
+            if (await run(fn, ...args).catch(() => false)) return
+          throw new Error(`still waiting for ${fn} ${args}; the page says: ${await run(() => document.body.innerText)}`)
+        },
+        type: (selector, text) => page.locator(selector).pressSequentially(text),
+        close: () => browser.close(),
+      }
+    }
+
+before(async () => {
+  const build = (out, note) => promisify(execFile)('node', ['build.mjs', '--out', out, '--note', note], { cwd: web })
+  await Promise.all([build(one, 'one'), build(two, 'two')])
+})
+after(() => rmSync(dir, { recursive: true, force: true }))
+
+const invite = { group_name: 'Tuesday crew', organizer_name: 'Maya', member_count: 4, season: null, start_date: null, full: false }
+const api = (req, res) => {
+  const known = req.url.startsWith('/v1/invites/')
+  res.writeHead(known ? 200 : 503, { 'content-type': 'application/json' }).end(JSON.stringify(known ? invite : {}))
+}
+
+/** A browser with a page, and a site that can go away and come back. */
+async function begin(t, root = one) {
+  let site = await serve({ root, api })
+  const browser = await launch(engine, {})
+  t.after(async () => {
+    await browser.close()
+    await site.close().catch(() => {})
+  })
+  const { url, port } = site
+  const see = (text) => browser.waitFor((text) => document.body.innerText.toLowerCase().includes(text.toLowerCase()), { args: [text] })
+  return {
+    browser,
+    see,
+    site: () => site,
+    stop: () => site.close(),
+    back: async (root) => void (site = await serve({ root, port, api })),
+    open: (path = '/app/') => browser.goto(url + path),
+    async tap(text) {
+      const find = `[...document.querySelectorAll('button')].filter((b) => !b.disabled && ((b.getAttribute('aria-label') ?? '') + ' ' + b.innerText).includes(`
+      await browser.waitFor(new Function('text', `return ${find}text)).length > 0`), { args: [text] })
+      await browser.eval(new Function('text', `${find}text))[0].click()`), text)
+    },
+    /** The whole of version `note` is on the device and in charge. */
+    ready: (note) =>
+      browser.waitFor(
+        async (note) => {
+          if (!(await navigator.serviceWorker.getRegistration('/app/'))?.active) return false
+          for (const key of await caches.keys()) {
+            const cache = await caches.open(key)
+            const page = await cache.match('/app/')
+            if (page && (await cache.match('/app/whole')) && (await page.text()).includes(`content="${note}"`)) return true
+          }
+          return false
+        },
+        { args: [note] },
+      ),
+    version: () => browser.eval(() => document.querySelector('meta[name=note]')?.content),
+  }
+}
+
+/** Day 1, from the first screen. */
+async function start(b) {
+  await b.tap('Start Day 1')
+  await b.see('Day 1 of 75')
+}
+const logDiet = async (b) => {
+  await b.tap('Attest diet kept today')
+  await dietLogged(b)
+}
+/** The board is up, the diet is on it, and the junk tile still waits. */
+const dietLogged = (b) =>
+  b.browser.waitFor(() => {
+    const labels = [...document.querySelectorAll('button')].map((button) => button.getAttribute('aria-label') ?? '')
+    return labels.includes('Attest no junk or alcohol today') && !labels.includes('Attest diet kept today')
+  })
+
+test('opened once, it starts a challenge, logs and reopens with no connection', async (t) => {
+  const b = await begin(t)
+  await b.open()
+  await b.see('Start Day 1')
+  await b.ready('one')
+  await b.stop()
+  await b.open()
+  await start(b)
+  await logDiet(b)
+  await b.open()
+  await dietLogged(b)
+  // Nothing the server says is ever kept.
+  const kept = await b.browser.eval(async () => {
+    const all = []
+    for (const key of await caches.keys()) for (const r of await (await caches.open(key)).keys()) all.push(new URL(r.url).pathname)
+    return all
+  })
+  assert.ok(kept.length > 8)
+  assert.deepEqual(kept.filter((path) => !path.startsWith('/app/')), [])
+  // Icons and the season come along; only the core this browser does not need stays behind.
+  const built = readdirSync(join(one, 'app/a')).filter((name) => !name.endsWith('.wasm'))
+  for (const name of built) assert.ok(kept.includes(`/app/a/${name}`), `${name} is not on the device`)
+})
+
+test('a friend who came by invite can reopen with no connection', async (t) => {
+  const b = await begin(t)
+  await b.open('/j/#CAMEL234')
+  await b.see('Tuesday crew')
+  await b.browser.type('#join-name', 'Sam')
+  await start(b)
+  await b.ready('one')
+  await b.stop()
+  await b.open()
+  await b.see('Day 1 of 75')
+})
+
+test('a new version waits for the next opening and never breaks an open tab', async (t) => {
+  const b = await begin(t)
+  await b.open()
+  await start(b)
+  await b.ready('one')
+  const chunk = readdirSync(join(one, 'app/a')).find((name) => name.startsWith('lent-'))
+  assert.ok(!readdirSync(join(two, 'app/a')).includes(chunk), 'the two builds should differ')
+  b.site().root = two
+  await b.open() // Finds the new version, and is still the old one.
+  assert.equal(await b.version(), 'one')
+  await b.see('Day 1 of 75')
+  await b.ready('two')
+  // The tab that was open keeps saving, and gets files the server has deleted.
+  await logDiet(b)
+  assert.equal(await b.browser.eval((path) => fetch(path).then((r) => r.status), `/app/a/${chunk}`), 200)
+  assert.equal(await b.version(), 'one')
+  await b.open()
+  assert.equal(await b.version(), 'two')
+  await dietLogged(b)
+  // And the new one, too, needs no connection.
+  await b.stop()
+  await b.open()
+  assert.equal(await b.version(), 'two')
+  await dietLogged(b)
+})
+
+test('an update that stops half way, or is not the real thing, changes nothing', async (t) => {
+  const b = await begin(t)
+  await b.open()
+  await start(b)
+  await b.ready('one')
+  let refused = 0
+  const fresh = readdirSync(join(two, 'app/a')).find((name) => /^main-.*js$/.test(name))
+  for (const kind of ['cut off', 'a sign-in page']) {
+    refused = 0
+    b.site().root = two
+    b.site().intercept = (req, res) => {
+      if (!req.url.endsWith(fresh)) return false
+      refused++
+      if (kind === 'cut off') {
+        res.writeHead(200, { 'content-type': 'text/javascript', 'content-length': 200_000 })
+        res.write('/* two */ ')
+        setTimeout(() => res.destroy(), 50)
+      } else res.writeHead(200, { 'content-type': 'text/html' }).end('<h1>Welcome to Airport Wi-Fi</h1>')
+      return true
+    }
+    await b.open()
+    for (let i = 0; i < 80 && refused < (kind === 'cut off' ? 1 : 2); i++) await new Promise((r) => setTimeout(r, 100))
+    assert.ok(refused > 0, `${kind}: the update was never tried`)
+    await new Promise((r) => setTimeout(r, 400))
+    await b.stop()
+    await b.open()
+    assert.equal(await b.version(), 'one', kind)
+    await b.see('Day 1 of 75')
+    await b.back(two)
+  }
+  // With a good connection it arrives after all.
+  await b.open()
+  await b.ready('two')
+  await b.open()
+  assert.equal(await b.version(), 'two')
+  await b.see('Day 1 of 75')
+})
+
+test('a page kept from before a deploy finds its way to the new one', async (t) => {
+  const b = await begin(t)
+  const old = readFileSync(join(one, 'j/index.html'))
+  b.site().root = two // The files the old page asks for are gone.
+  let served = 0
+  b.site().intercept = (req, res) => {
+    if (req.url !== '/j/' || served++) return false
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(old)
+    return true
+  }
+  await b.open('/j/#CAMEL234')
+  await b.see('Tuesday crew')
+  assert.equal(await b.version(), 'two')
+  assert.equal(served, 2)
+})

@@ -1,0 +1,15 @@
+.install { position: relative; display: flex; flex-direction: column; gap: var(--s); }
+.install h3 { font-size: 17px; font-weight: 800; padding-right: 36px; }
+.install > p { font-size: 15px; }
+.install-close { position: absolute; top: 4px; right: 4px; color: var(--ink-60); }
+.install .btn { margin-top: var(--xs); }
+.install-steps { display: grid; grid-template-columns: 1fr 1fr; gap: var(--m); margin: var(--xs) 0; }
+.install-steps li { display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.install-steps svg { width: 100%; max-width: 190px; }
+.install-steps path { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.install-steps .paper { fill: var(--raised); stroke: var(--ink-25); stroke-width: 1.5; }
+.install-steps .rule { stroke: var(--ink-10); }
+.install-steps .faint { stroke: var(--ink-25); }
+.install-steps .spot { fill: color-mix(in srgb, var(--oasis) 22%, transparent); }
+.install-steps .mark { stroke: var(--oasis); }
+#main > .install { margin-top: var(--l); }

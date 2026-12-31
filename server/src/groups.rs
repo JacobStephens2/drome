@@ -567,7 +567,9 @@ fn member_presence_dto(
     // this challenge's cutoff. A member who hasn't synced today is projected at
     // that offset and honestly shows today's tasks not-done. Documented
     // approximation (docs/PHASE2.md group day-state).
-    let tz_offset_secs = last_tz_offset(conn, member_id, &active_id)?.unwrap_or(0);
+    // Before their first log, it is the offset they started the challenge at.
+    let tz_offset_secs =
+        last_tz_offset(conn, member_id, &active_id)?.unwrap_or(challenge.created_at.tz_offset_secs);
     let now = LocalInstant {
         epoch_secs: now_epoch,
         tz_offset_secs,

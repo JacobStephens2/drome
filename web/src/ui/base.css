@@ -121,7 +121,6 @@ dialog::backdrop { background: var(--scrim); animation: fade 0.2s; }
 .jerome .fill { -webkit-mask: var(--jerome-mask) center / contain no-repeat; mask: var(--jerome-mask) center / contain no-repeat; }
 .jerome .trace { background: var(--camel); -webkit-mask: var(--jerome-trace) center / contain no-repeat; mask: var(--jerome-trace) center / contain no-repeat; }
 .jerome .eye { background: var(--ink); -webkit-mask: var(--jerome-eye) center / contain no-repeat; mask: var(--jerome-eye) center / contain no-repeat; }
-.jerome .wave { fill: var(--oasis); }
 
 /* A friend's nudge */
 .nudge { position: fixed; z-index: 20; top: calc(var(--s) + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: min(568px, calc(100vw - 32px)); display: flex; align-items: center; padding: var(--s) var(--s) var(--s) var(--m); border-radius: 16px; background: color-mix(in srgb, var(--camel) 22%, var(--sand)); box-shadow: var(--shadow); animation: drop 0.4s var(--snappy); }

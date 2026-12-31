@@ -1,0 +1,17 @@
+.jerome { transform-origin: 50% 100%; }
+.jerome.glad { animation: jerome-glad 1.396s infinite; will-change: transform; }
+.jerome .fill { overflow: hidden; }
+.jerome-water { position: absolute; inset: 0; will-change: transform; }
+.jerome-water.back { opacity: 0.45; }
+/* 2.4 wavelengths wide where Jerome is 1.4; the top 2.5% is room for crests. */
+.jerome-water svg { position: absolute; left: 0; top: -2.5%; width: 171.4286%; height: 102.5%; animation: jerome-flow 4.189s linear infinite paused; will-change: transform; }
+.jerome-water.back svg { animation-duration: 5.712s; }
+.jerome .flowing svg { animation-play-state: running; }
+.jerome-water path { fill: var(--oasis); }
+@keyframes jerome-flow { to { transform: translateX(-41.6667%); } }
+/* sin(4.5 t): two degrees each way, three pixels up at each end. */
+@keyframes jerome-glad {
+  0%, 50%, 100% { transform: none; animation-timing-function: cubic-bezier(0.61, 1, 0.88, 1); }
+  25% { transform: translateY(-3px) rotate(2deg); animation-timing-function: cubic-bezier(0.12, 0, 0.39, 0); }
+  75% { transform: translateY(-3px) rotate(-2deg); animation-timing-function: cubic-bezier(0.12, 0, 0.39, 0); }
+}

@@ -70,7 +70,7 @@ All JSON, all under `/v1`, same auth and error shape as PHASE2.md.
 | `GET /v1/web/config` | none | `{group_pass:{enabled, price_cents, currency, free_members, max_members}, seasons:[{id, name, start_date, length_days, open}]}` |
 | `GET /v1/invites/:code` | none | `{group_name, organizer_name, member_count, season, start_date, full}`; 404 when unknown. Counts one link open. |
 | `POST /v1/auth/guest {guest_key}` | none | get-or-create the guest account for this key, returns the usual session, sets the cookie |
-| `POST /v1/auth/guest/recover` | cookie | session plus `guest_key`, or 204 when there is nothing to recover |
+| `POST /v1/auth/guest/recover` | cookie | session plus `guest_key` and `email` (or null), or 204 when there is nothing to recover |
 | `POST /v1/auth/guest/forget` | none | clears the cookie |
 | `POST /v1/account/email {email, code}` | bearer | attach a proven email to this account. 409 `identity_already_linked` leaves the code unspent, so the client can offer `/v1/auth/email/verify` with it |
 | `POST /v1/groups {name, display_name, season?, start_date?}` | bearer | as before; list, detail and join responses also carry `season`, `start_date` |

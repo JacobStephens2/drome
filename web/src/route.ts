@@ -1,6 +1,8 @@
 // The few addresses the app understands. An invite is drome.day/j/#CODE: the
 // code stays in the browser and out of every server log (docs/WEB.md, "Links").
 
+declare const __PREVIEW__: boolean
+
 const PENDING = 'drome.invite'
 
 const CODE = /^[A-Z0-9]{6,12}$/
@@ -34,7 +36,7 @@ export function clearInvite(): void {
   try {
     sessionStorage.removeItem(PENDING)
   } catch {}
-  history.replaceState(null, '', new URL('../app/', location.href).pathname)
+  history.replaceState(null, '', __PREVIEW__ ? location.pathname : new URL('../app/', location.href).pathname)
 }
 
 /** `#group=ID&pass=ok`, where Stripe sends the organizer back to. */
@@ -45,6 +47,13 @@ export function takePassReturn(): { group: string; outcome: string } | null {
   if (!group || !outcome) return null
   history.replaceState(null, '', location.pathname)
   return { group, outcome }
+}
+
+/** `#water`, the Home Screen icon's shortcut (static/public/manifest.webmanifest). */
+export function takeWaterShortcut(): boolean {
+  if (location.hash !== '#water') return false
+  history.replaceState(null, '', location.pathname)
+  return true
 }
 
 export function inviteLink(code: string): string {

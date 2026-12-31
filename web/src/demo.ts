@@ -5,10 +5,12 @@
 import { addDays, now, wallDate } from './core/clock'
 import type { Store } from './core/store'
 
-export async function seedDemo(store: Store, day: number): Promise<void> {
+/** `gap`: yesterday lacks its reading, as in the iPhone's fixture. */
+export async function seedDemo(store: Store, day: number, gap = false): Promise<void> {
   const at = now()
   const noon = (back: number) => ({ ...at, epoch_secs: at.epoch_secs - back * 86_400 })
-  const today = wallDate(at)
+  // The day turns at 4 AM, as below.
+  const today = wallDate({ ...at, epoch_secs: at.epoch_secs - 240 * 60 })
   await store.write((call) => {
     call.reset_all_data()
     call.create_challenge({
@@ -38,12 +40,12 @@ export async function seedDemo(store: Store, day: number): Promise<void> {
       call.log_water({ ...on, ml: 3785 })
       call.log_workout({ ...on, duration_min: 45, outdoor: true, note: 'Walk by the river' })
       call.log_workout({ ...on, duration_min: 30, outdoor: false })
-      if (back !== 1) call.log_reading({ ...on, book_title: 'Atomic Habits', pages: 12 })
+      if (!(gap && back === 1)) call.log_reading({ ...on, book_title: 'Atomic Habits', pages: 12 })
       call.log_diet_ok(on)
       call.log_no_junk_ok(on)
       call.log_photo_done(on)
     }
-    const on = { now: at, effective_date: today }
+    const on = { now: at }
     call.log_water({ ...on, ml: 1420 })
     call.log_workout({ ...on, duration_min: 45, outdoor: true, note: 'Walk by the river' })
     call.log_diet_ok(on)

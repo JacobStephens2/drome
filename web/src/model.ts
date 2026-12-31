@@ -78,10 +78,13 @@ export const pendingWeekly = signal<WeeklyMoment | null>(null)
 export const pendingChug = signal<ChugCheck | null>(null)
 export const lastError = signal<string | null>(null)
 export const lastWaterEventUuid = signal<string | null>(null)
+/** True while someone who finished is setting up another challenge. */
+export const startingNext = signal(false)
 /** False until the first log is stored in a browser that can store. */
 export const storageWorks = signal(true)
 
 let pendingWaterMl = 0
+let lastPour: Promise<void> = Promise.resolve()
 const changeListeners = new Set<() => void>()
 
 /** Sync hooks in here: called after every local change. */
@@ -176,6 +179,14 @@ export async function logWater(ml: number, date?: DayDate | null): Promise<void>
     })
     return
   }
+  // One after another: two quick taps must not both pass the anti-chug guard
+  // because the first was still being saved.
+  lastPour = lastPour.then(() => guardedPour(ml))
+  return lastPour
+}
+
+async function guardedPour(ml: number): Promise<void> {
+  if (pendingChug.value) return // Already asking about the tap before this one.
   let check: ChugCheck
   try {
     check = store.read.check_chug({ now: now(), add_ml: ml })
@@ -313,10 +324,17 @@ export async function backfill(days: BackfilledDay[]): Promise<boolean> {
 /** Starts a challenge, with everything set up on the way in, in one save. */
 export async function startChallenge(
   config: Omit<NewChallenge, 'created_at'>,
-  extras: { presets?: ContainerPreset[]; days?: BackfilledDay[]; jobExtra?: boolean } = {},
+  extras: {
+    presets?: ContainerPreset[]
+    days?: BackfilledDay[]
+    jobExtra?: boolean
+    /** Leaves a challenge that another tab started in the meantime alone. */
+    onlyIfNone?: boolean
+  } = {},
 ): Promise<boolean> {
   const at = now()
   const done = await save((call) => {
+    if (extras.onlyIfNone && call.active_challenge()) return
     call.create_challenge({ challenge: { ...config, created_at: at } })
     if (extras.presets?.length) call.update_presets({ now: at, presets: extras.presets })
     if (extras.jobExtra) call.set_extra_enabled({ now: at, id: 'job_application', enabled: true })
@@ -372,7 +390,7 @@ export async function importBackup(snapshot: string): Promise<void> {
 export async function resetEverything(kv: Record<string, unknown> = {}): Promise<boolean> {
   const done = await save((call) => call.reset_all_data(), {
     photos: { removeAll: true },
-    kv: { lastBackupAt: undefined, hasDragPoured: undefined, ...kv },
+    kv: { lastBackupAt: undefined, hasDragPoured: undefined, season: undefined, ...kv },
   })
   if (!done) return false
   batch(() => {

@@ -17,7 +17,17 @@
   --on-accent: #ffffff;
   --raised: #fbf6ec;
   --scrim: rgb(28 25 23 / 0.45);
+  /* A camera reads dark on light, in both themes. */
+  --qr-ink: #1c1917;
+  --qr-paper: #ffffff;
   --shadow: 0 2px 10px rgb(0 0 0 / 0.12);
+
+  /* The share card is a fixed picture: the light desert in both themes. */
+  --card-sand: #f3ead8;
+  --card-ink: #292524;
+  --card-clay: #c2410c;
+  --card-camel: #b45309;
+  --card-done: #15803d;
 
   --xs: 4px;
   --s: 8px;
@@ -42,8 +52,20 @@
     --scrim: rgb(0 0 0 / 0.6);
   }
 }
+/* The end-of-day moment always happens at night, whatever the theme. */
+.night {
+  color-scheme: dark;
+  --sand: #1c1917;
+  --ink: #ede3d1;
+  --oasis: #22d3ee;
+  --clay-text: #fb8a57;
+  --camel-text: #e59a4c;
+  --done-text: #58c07d;
+  --miss-text: #f58a8a;
+  --raised: #28231f;
+}
 /* `opacity(0.6)` of ink, the way the iPhone screens write it: ink(60). */
-:root {
+:root, .night {
   --ink-75: color-mix(in srgb, var(--ink) 80%, var(--sand));
   --ink-60: color-mix(in srgb, var(--ink) 72%, var(--sand));
   --ink-25: color-mix(in srgb, var(--ink) 25%, transparent);

@@ -1,0 +1,16 @@
+.export { padding-top: var(--s); }
+.export-act > svg, .export-last > svg { flex: none; }
+.export-act { color: var(--clay-text); }
+.export-last strong { font-size: 16px; font-weight: 800; }
+.export-last p { font-size: 13px; color: var(--ink-60); }
+.export-last.stale { color: var(--miss-text); background: color-mix(in srgb, var(--miss) 12%, transparent); }
+.export-last.stale p { color: inherit; }
+.export-saved { display: flex; align-items: center; justify-content: center; gap: var(--s); font-size: 14px; font-weight: 700; color: var(--done-text); }
+.sheet-in > .export-saved { position: sticky; bottom: var(--m); width: fit-content; margin: var(--m) auto 0; padding: 10px var(--m); border-radius: 999px; background: var(--raised); box-shadow: var(--shadow); }
+
+.restore { padding-top: var(--s); }
+.restore > p { font-size: 15px; }
+.restore-facts dl { display: grid; grid-template-columns: auto 1fr; gap: 6px var(--m); margin-top: var(--s); font-size: 15px; }
+.restore-facts dt { color: var(--ink-60); font-weight: 600; }
+.restore-facts dd { text-align: right; font-weight: 700; }
+.restore-replace { color: var(--miss-text); }

@@ -1,0 +1,55 @@
+/* Everything fits without scrolling on a common phone: Jerome takes what the
+   rest leaves, and a short screen shows two pours at a time instead of three. */
+.water-sheet { --pours: calc(3 * var(--tap)); --rest: calc(420px + var(--pours)); }
+@media (max-height: 820px) { .water-sheet { --pours: calc(2 * var(--tap)); } }
+@media (min-width: 700px) { .water-sheet { --rest: calc(444px + var(--pours)); } }
+.water-day { padding: 6px 0 0 var(--s); font-size: 13px; font-weight: 900; letter-spacing: 0.5px; color: var(--ink-60); }
+
+.water-counter { display: flex; flex-direction: column; justify-content: center; min-height: 72px; text-align: center; }
+.water-to-go { font-size: 20px; font-weight: 700; color: var(--ink-75); }
+.water-done { font-size: 34px; font-weight: 900; letter-spacing: -0.5px; line-height: 1.2; color: var(--done-text); }
+.water-final { font-size: 24px; font-weight: 900; letter-spacing: -0.5px; line-height: 1.2; color: var(--oasis); }
+.water-total { font-size: 15px; font-weight: 600; color: var(--ink-60); }
+
+.water-jerome { position: relative; width: fit-content; margin: var(--m) auto 0; }
+.water-grab { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: grab; border-radius: 24px; }
+.water-grab:active { cursor: grabbing; }
+.water-grab .jerome { height: clamp(170px, 100dvh - var(--rest), 280px); }
+.water-pill {
+  position: absolute; top: calc(-1 * var(--s)); left: 50%; transform: translateX(-50%); pointer-events: none; white-space: nowrap;
+  padding: var(--s) var(--m); border-radius: 999px; background: var(--oasis); color: var(--sand); font-size: 20px; font-weight: 900; line-height: 1.2;
+  animation: fade 0.15s;
+}
+.water-pill small { margin-left: var(--s); font-size: 13px; font-weight: 700; }
+.water-hint { margin-top: var(--s); text-align: center; font-size: 13px; font-weight: 600; color: var(--ink-60); }
+.water-pace { margin: var(--s) auto 0; max-width: 44ch; min-height: 20px; text-align: center; font-size: 14px; font-weight: 600; color: var(--ink-75); text-wrap: balance; }
+.water-pace.met { color: var(--done-text); }
+.water-pace.late { color: var(--clay-text); }
+
+.water-presets { display: flex; gap: var(--s); margin: var(--m) calc(-1 * var(--m)) 0; padding: var(--xs) var(--m); overflow-x: auto; scrollbar-width: none; }
+.water-presets::-webkit-scrollbar { display: none; }
+.water-presets button {
+  flex: 1 0 auto; min-width: 104px; min-height: 60px; padding: 0 var(--m); border-radius: 14px; background: var(--oasis); color: var(--sand);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; transition: transform 0.12s var(--snappy);
+}
+.water-presets button:active { transform: scale(0.96); }
+.water-presets b { font-size: 18px; font-weight: 900; line-height: 1.3; }
+.water-presets span { font-size: 12px; font-weight: 600; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.water-label { margin-top: var(--m); font-size: 12px; }
+/* Its full height from the start, so Jerome never moves as pours come in. */
+.water-sheet .pours { height: var(--pours); }
+.water-actions { display: flex; gap: var(--s); margin-top: var(--s); }
+.water-actions .btn { flex: 1; min-height: var(--tap); font-size: 15px; }
+
+/* Near the top on a phone, where the keyboard does not cover its button. */
+.water-custom .sheet-in { padding-bottom: var(--l); }
+@media (max-width: 699px) {
+  .sheet.water-custom { inset: max(10dvh, env(safe-area-inset-top)) var(--s) auto; width: auto; border-radius: 20px; animation-name: pop; }
+}
+.water-custom .btn { margin-top: var(--l); font-weight: 900; }
+.water-custom .btn:disabled { opacity: 0.4; }
+.water-amount { display: flex; align-items: baseline; justify-content: center; gap: var(--s); margin-top: var(--l); font-size: 22px; font-weight: 700; color: var(--ink-75); }
+.water-amount input { width: 130px; border: 0; background: none; padding: 0; text-align: right; font-size: 44px; font-weight: 900; line-height: 1.2; color: var(--ink); font-variant-numeric: tabular-nums; outline: 0; border-bottom: 3px solid var(--ink-25); border-radius: 0; }
+.water-amount input:focus { border-color: var(--oasis); }
+.water-amount input::placeholder { color: var(--ink-25); opacity: 1; }

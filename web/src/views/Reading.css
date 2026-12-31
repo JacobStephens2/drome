@@ -1,0 +1,24 @@
+.reading { display: flex; flex-direction: column; gap: var(--l); padding-top: var(--s); }
+.reading hr { width: 100%; border: 0; border-top: 1px solid var(--ink-10); margin: 0; }
+.reading-count { font-size: 17px; font-weight: 600; color: var(--ink-75); }
+.reading-count .counter { color: var(--ink); }
+.reading-bar { height: 8px; border-radius: 4px; background: var(--ink-10); overflow: hidden; }
+.reading-bar span { display: block; height: 100%; border-radius: 4px; background: var(--clay); transition: width 0.35s var(--snappy); }
+.reading-bar.done span { background: var(--done); }
+.reading-status { display: flex; align-items: center; gap: 6px; min-height: 22px; font-size: 15px; font-weight: 600; color: var(--ink-75); }
+.reading-status.done { font-weight: 700; color: var(--done-text); }
+
+.reading-ten { min-height: 64px; border-radius: 16px; font-size: 20px; font-weight: 900; letter-spacing: -0.3px; }
+.reading-custom { display: flex; align-items: center; gap: var(--s); }
+.reading-custom output { min-width: 52px; text-align: center; font-size: 22px; font-weight: 900; }
+.reading-step { width: var(--tap); height: var(--tap); border-radius: 50%; background: var(--ink-10); display: grid; place-items: center; }
+.reading-step:disabled { opacity: 0.35; }
+.reading-log { margin-left: auto; min-width: 96px; min-height: var(--tap); padding: 0 var(--m); border-radius: 12px; box-shadow: inset 0 0 0 2px var(--clay-text); color: var(--clay-text); font-size: 17px; font-weight: 700; }
+.reading-undo { display: flex; align-items: center; justify-content: center; gap: var(--s); min-height: var(--tap); font-size: 15px; font-weight: 600; color: var(--ink-75); }
+
+.reading-book { font-size: 20px; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+.reading-book.none { color: var(--ink-60); }
+.reading-edit { color: var(--clay-text); margin-right: calc(-1 * var(--s)); }
+.reading-save { min-width: 60px; min-height: var(--tap); font-size: 17px; font-weight: 700; color: var(--clay-text); }
+.reading-total { font-size: 15px; font-weight: 600; color: var(--ink-75); }
+.reading-total b { font-size: 28px; font-weight: 900; letter-spacing: -0.5px; color: var(--ink); }

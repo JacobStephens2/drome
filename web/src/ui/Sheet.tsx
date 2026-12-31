@@ -4,7 +4,8 @@
 import type { ComponentChildren } from 'preact'
 import { useEffect, useId, useRef } from 'preact/hooks'
 
-function useModal(onClose: () => void) {
+/** Shows a <dialog> as a modal for as long as its component is mounted. */
+export function useModal(onClose: () => void) {
   const ref = useRef<HTMLDialogElement>(null)
   const close = useRef(onClose)
   close.current = onClose

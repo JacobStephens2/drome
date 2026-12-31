@@ -1,0 +1,15 @@
+.keepsafe-offer { display: flex; gap: var(--m); margin-top: var(--l); }
+.keepsafe-offer .foot { margin: 2px 0 var(--s); }
+.keepsafe-offer .grow { flex: 1; min-width: 0; }
+.keepsafe-shield { color: var(--done-text); flex: none; }
+.keepsafe .stack { padding-top: var(--s); }
+.keepsafe-hero { width: 96px; height: 96px; margin: 0 auto; border-radius: 50%; display: grid; place-items: center; background: var(--ink-06); color: var(--camel-text); }
+.keepsafe-hero.done { background: color-mix(in srgb, var(--done) 14%, transparent); color: var(--done-text); }
+.keepsafe-done { font-size: 22px; font-weight: 900; letter-spacing: -0.3px; margin-bottom: var(--xs); }
+.keepsafe-code { letter-spacing: 3px; min-width: 0; }
+.keepsafe-code::placeholder { letter-spacing: 0; }
+.keepsafe-other { align-self: flex-start; margin-left: calc(-1 * var(--m)); }
+
+/* Down by the tabs, so "Day 1" at the top stays in view. */
+.notice { top: auto; bottom: calc(64px + env(safe-area-inset-bottom)); animation-name: notice; }
+@keyframes notice { from { opacity: 0; translate: 0 16px; } }

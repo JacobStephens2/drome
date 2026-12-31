@@ -103,27 +103,39 @@ export class Core {
   }
 }
 
-/** Reads the core's bytes. The file is stored gzipped because the web server
- *  does not compress it; a server that unpacks it on the way is fine too. */
-async function wasmBytes(url: string, plainUrl: string): Promise<BufferSource> {
-  const get = async (from: string) => {
-    const response = await fetch(from)
-    if (!response.ok) throw new Error(`core: HTTP ${response.status}`)
-    return new Uint8Array(await response.arrayBuffer())
-  }
-  if (typeof DecompressionStream === 'undefined') return get(plainUrl)
-  const bytes = await get(url)
-  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes
-  const plain = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
-  return new Response(plain).arrayBuffer()
+/** Fetches the core as WebAssembly. The file is stored gzipped because the web
+ *  server does not compress it; a server that unpacks it on the way is fine
+ *  too. It comes out as a stream, so the browser compiles while it downloads. */
+async function wasmResponse(url: string, plainUrl: string): Promise<Response> {
+  const unpacks = typeof DecompressionStream !== 'undefined'
+  const response = await fetch(unpacks ? url : plainUrl)
+  if (!response.ok) throw new Error(`core: HTTP ${response.status}`)
+  const headers = { 'content-type': 'application/wasm' }
+  if (!unpacks || !response.body) return new Response(await response.arrayBuffer(), { headers })
+  const reader = response.body.getReader()
+  const first = await reader.read()
+  const all = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    start(controller) {
+      if (first.value) controller.enqueue(first.value)
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read()
+      if (done) controller.close()
+      else controller.enqueue(value)
+    },
+    cancel: (reason) => reader.cancel(reason),
+  })
+  // WebAssembly starts with a zero byte, gzip never does.
+  const packed = first.value?.[0] !== 0
+  return new Response(packed ? all.pipeThrough(new DecompressionStream('gzip')) : all, { headers })
 }
 
 let loading: Promise<void> | null = null
 
 /** Loads the core once. A failed load can be tried again. */
 export function loadCore(url: string, plainUrl: string): Promise<void> {
-  loading ??= wasmBytes(url, plainUrl)
-    .then((bytes) => init({ module_or_path: bytes }))
+  loading ??= wasmResponse(url, plainUrl)
+    .then((response) => init({ module_or_path: response }))
     .then(
       () => undefined,
       (error) => {

@@ -1,0 +1,22 @@
+.group-back { color: var(--clay-text); margin-left: calc(-1 * var(--s)); }
+.group .bar { margin-bottom: var(--s); }
+.group .bar h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-start { font-weight: 700; }
+.group-retry { align-self: flex-start; }
+.group-leave { color: var(--miss-text); }
+.group-member { padding: 10px var(--m) 14px; }
+.group-member + .group-member { border-top: 1px solid var(--ink-10); }
+.group-member .row { min-height: var(--tap); }
+.group-name { font-size: 16px; overflow-wrap: anywhere; }
+.group-you { font-size: 11px; font-weight: 900; letter-spacing: 0.5px; color: var(--on-accent); background: var(--camel); border-radius: 999px; padding: 2px var(--s); }
+.group-day { display: flex; align-items: baseline; gap: var(--s); font-size: 15px; margin-bottom: 10px; }
+.group-day b { font-weight: 900; text-transform: uppercase; }
+.group-dots { display: flex; align-items: center; gap: var(--s); }
+.group-dot { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--ink-60); }
+.group-dot.on { background: var(--done-text); box-shadow: none; }
+.group-rule { width: 1px; height: 16px; background: var(--ink-25); margin: 0 var(--xs); }
+.group-star { width: 18px; height: 18px; fill: none; stroke: var(--ink-60); stroke-width: 2; stroke-linejoin: round; }
+.group-star.on { fill: var(--camel-text); stroke: var(--camel-text); }
+.group-nudge { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.group-nudge:disabled { opacity: 1; }
+.group-nudge.done { color: var(--ink-60); box-shadow: inset 0 0 0 1.5px var(--ink-25); }
