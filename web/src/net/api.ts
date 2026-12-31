@@ -187,14 +187,17 @@ const group = (id: string) => `groups/${encodeURIComponent(id)}`
 
 export const api = {
   webConfig: () => get<WebConfig>('web/config'),
-  invite: (code: string) => get<Invite>(`invites/${encodeURIComponent(code)}`),
+  /** Posted, so the code stays out of every access log. */
+  invite: (code: string) => post<Invite>('invites', { code }),
   count: (event: string, seconds?: number) =>
     call<void>('POST', 'count', { body: { event, seconds }, keepalive: true }),
 
   guest: (guest_key: string) => post<AuthReply>('auth/guest', { guest_key }),
   /** Undefined when this browser has nothing to recover. */
-  recover: () => post<(AuthReply & { guest_key: string; email: string | null }) | undefined>('auth/guest/recover'),
-  forget: () => post<void>('auth/guest/forget'),
+  recover: () => post<(AuthReply & { guest_key: string; email: string | null }) | undefined>('auth/guest/recover', {}),
+  forget: () => call<void>('POST', 'auth/guest/forget', { body: {}, keepalive: true }),
+  /** Moves a guest's places in groups to this account and ends the guest. */
+  absorbGuest: (guest_key: string, token: string) => post<void>('account/absorb-guest', { guest_key }, token),
   refresh: (refresh_token: string) => post<AuthReply>('auth/refresh', { refresh_token }),
   requestCode: (email: string) => post<void>('auth/email/request', { email }),
   verifyCode: (email: string, code: string) => post<AuthReply>('auth/email/verify', { email, code }),
@@ -207,14 +210,15 @@ export const api = {
     // Browsers refuse a keepalive body over 64 KB.
     call<SyncReply>('POST', 'sync', { body, token, keepalive: body.events.length < 40 }),
 
+  // `can_wait`: this client knows what it means to wait for a place.
   groups: (token: string) => get<{ groups: GroupSummary[]; waiting?: WaitingGroup[] }>('groups', token),
   group: (id: string, token: string) => get<GroupDetail>(group(id), token),
   createGroup: (
     body: { name: string; display_name: string; start_date?: DayDate; season?: string },
     token: string,
-  ) => post<GroupRef>('groups', body, token),
+  ) => post<GroupRef>('groups', { ...body, can_wait: true }, token),
   joinGroup: (invite_code: string, display_name: string, token: string) =>
-    post<JoinReply>('groups/join', { invite_code, display_name }, token),
+    post<JoinReply>('groups/join', { invite_code, display_name, can_wait: true }, token),
   leaveGroup: (id: string, token: string) => post<void>(`${group(id)}/leave`, undefined, token),
   nudge: (id: string, to_member_handle: string, token: string) =>
     post<void>(`${group(id)}/nudge`, { to_member_handle }, token),

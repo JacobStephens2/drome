@@ -1,0 +1,26 @@
+{
+  "id": "/app/",
+  "name": "Drome",
+  "short_name": "Drome",
+  "description": "A calm, honest tracker for a 75-day challenge. Fill Jerome the camel as you drink.",
+  "lang": "en",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "background_color": "#f3ead8",
+  "theme_color": "#f3ead8",
+  "categories": ["health", "lifestyle"],
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "Water",
+      "description": "Log water",
+      "url": "/app/#water",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

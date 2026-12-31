@@ -132,6 +132,7 @@ function fakeStore(active, agreed) {
         prepare_sync: () => ({ device_id: 'd', last_server_seq: 0, events: it.events, config_json: '{}', local_context: 'x' }),
         apply_sync_response: ({ response }) => {
           if (it.stale) return { outcome: 'StaleReset' }
+          if (it.arrives) it.active = it.arrives
           if (response.winner_challenge_id) it.active = response.winner_challenge_id
           return { outcome: 'Applied' }
         },
@@ -206,4 +207,57 @@ test('a full batch asks for another round', async () => {
   assert.equal((await exchange(store, 7, async () => answer())).more, true)
   store.events = []
   assert.equal((await exchange(store, 7, async () => answer({ more: true }))).more, true)
+})
+
+test('starting over is taken back only when the person asks', async () => {
+  const store = fakeStore(null, { account: 7, challenge: 'a' })
+  const result = await exchange(
+    store,
+    7,
+    async (body) => {
+      assert.equal(body.replace_challenge_id, undefined)
+      store.arrives = 'a' // Comes with the config, inside the save.
+      return answer()
+    },
+    { invited: true },
+  )
+  assert.equal(result.applied, true)
+  assert.equal(store.kv.get('syncAgreed').challenge, 'a')
+})
+
+test('a full account gets nothing more, and still hands over what is new', async () => {
+  const store = fakeStore('a')
+  store.events = Array.from({ length: 500 }, () => ({}))
+  const result = await exchange(store, 7, async (body) => (assert.deepEqual(body.events, []), answer()), { full: true })
+  assert.deepEqual(result, { applied: true, conflict: false, more: false }, 'no endless asking')
+  assert.equal((await exchange(store, 7, async () => answer({ more: true }), { full: true })).more, true)
+})
+
+test('what goes over the wire: codes stay out of addresses, and waiting is understood', async () => {
+  const { api } = await load('net/api.ts')
+  const calls = []
+  const real = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url, init.headers['content-type'], init.body && JSON.parse(init.body)])
+    return new Response('{}')
+  }
+  try {
+    await api.invite('ABCD2345')
+    await api.recover()
+    await api.forget()
+    await api.joinGroup('ABCD2345', 'Ben', 't')
+    await api.createGroup({ name: 'Crew', display_name: 'Ben' }, 't')
+    await api.absorbGuest('k', 't')
+  } finally {
+    globalThis.fetch = real
+  }
+  const json = 'application/json'
+  assert.deepEqual(calls, [
+    ['POST', '/v1/invites', json, { code: 'ABCD2345' }],
+    ['POST', '/v1/auth/guest/recover', json, {}],
+    ['POST', '/v1/auth/guest/forget', json, {}],
+    ['POST', '/v1/groups/join', json, { invite_code: 'ABCD2345', display_name: 'Ben', can_wait: true }],
+    ['POST', '/v1/groups', json, { name: 'Crew', display_name: 'Ben', can_wait: true }],
+    ['POST', '/v1/account/absorb-guest', json, { guest_key: 'k' }],
+  ])
 })

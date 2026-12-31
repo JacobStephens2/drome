@@ -83,7 +83,9 @@ export async function install(
   }
   // `seen`: this browser has its answer about an earlier guest account, so it
   // never asks again. Clearing the site's data clears this too.
-  await saveSettings({ session: next, dataOwner: next.accountId, seen: true, ...also })
+  // A guest's cookie is new and wanted: an older wish to clear it is over.
+  const forgotten = who.guest ? { forgetCookie: undefined } : {}
+  await saveSettings({ session: next, dataOwner: next.accountId, seen: true, ...forgotten, ...also })
   era++
   session.value = next
   channel?.postMessage('changed')
@@ -98,11 +100,12 @@ export async function noteEmail(email: string): Promise<void> {
   channel?.postMessage('changed')
 }
 
-/** Ends the session here. The days stay. */
+/** Ends the session here. The days stay. Joins still waiting for the network
+ *  go with it: carrying them out would sign the person in again. */
 export async function clearSession(also: Record<string, unknown> = {}): Promise<void> {
-  era++
+  era++ // Whatever is on its way for this session is too late from here on.
+  await saveSettings({ session: undefined, pendingJoins: undefined, ...also })
   session.value = null
-  await saveSettings({ session: undefined, ...also })
   channel?.postMessage('changed')
 }
 
@@ -123,7 +126,22 @@ export async function recoverGuest(): Promise<boolean> {
   return oneTab('session', recoverLocked)
 }
 
+/** Has the browser drop the cookie that brings a guest account back, once
+ *  someone has left it. Noted under `forgetCookie` in the same save as the
+ *  leaving, so one without a network is made up for before anything else. */
+export async function forgetGuest(): Promise<void> {
+  await sessionReady
+  await oneTab('session', forgetLocked)
+}
+
+async function forgetLocked(): Promise<void> {
+  if (!(await settings.setting('forgetCookie'))) return
+  await api.forget()
+  await settings.setSetting('forgetCookie', undefined)
+}
+
 async function recoverLocked(): Promise<boolean> {
+  await forgetLocked()
   if (session.value || (await settings.setting('seen'))) return false
   const found = await api.recover()
   if (!found) {
@@ -135,12 +153,15 @@ async function recoverLocked(): Promise<boolean> {
 }
 
 /** Makes sure there is an account to sync to, making a guest one if needed:
- *  a random key, no email, no name. */
-export async function ensureAccount(): Promise<void> {
+ *  a random key, no email, no name. `wanted` is asked last thing before, for
+ *  work that began while someone was signed in: signing out ends that work. */
+export async function ensureAccount(wanted?: () => Promise<boolean>): Promise<void> {
   await sessionReady
   if (session.value) return
   await oneTab('session', async () => {
-    if (session.value || (await recoverLocked())) return
+    if (session.value) return
+    if (wanted && !(await wanted())) throw new SignedOut()
+    if (!(await settings.setting('seen')) && (await recoverLocked())) return
     let key = await settings.setting<string>('guestKey')
     if (!key) {
       // Saved before it is used, so an answer that gets lost costs nothing.
@@ -187,6 +208,7 @@ function renew(refused: string): Promise<Session> {
 }
 
 async function renewLocked(refused: string): Promise<Session> {
+  const mine = era
   const saved = await settings.setting<Session>('session')
   if (!saved || saved.accountId !== session.value?.accountId) throw new Superseded()
   // Another tab has been here already.
@@ -210,10 +232,11 @@ async function renewLocked(refused: string): Promise<Session> {
   }
   // Signed out or switched accounts while that was on its way: leave it be.
   const still = await settings.setting<Session>('session')
-  if (still?.access !== saved.access) throw new Superseded()
+  if (era !== mine || still?.access !== saved.access) throw new Superseded()
   const next = { ...saved, access: reply.access_token, refresh: reply.refresh_token }
   // The server has already changed the tokens: use them even if saving fails.
-  await settings.setSetting('session', next).catch((error) => console.warn('session not saved', error))
+  // In the same queue as signing out, which therefore always has the last word.
+  await saveSettings({ session: next }).catch((error) => console.warn('session not saved', error))
   channel?.postMessage('changed')
   return adopt(next)
 }
@@ -225,7 +248,8 @@ function adopt(next: Session): Session {
 }
 
 async function forceOut(): Promise<never> {
-  await clearSession()
+  await clearSession().catch((error) => console.error(error))
+  session.value = null
   hooks.forcedOut()
   throw new SignedOut()
 }

@@ -88,7 +88,7 @@ test('an email that opens another account: a backup first, then its days, and th
     const { members } = await w.call('GET', `/groups/${group.id}`, ana)
     return members.length === 2 && members[1].display_name === 'Cy' && members[1].day_index >= 3
   })
-  await w.until('settled', async () => !(await page.setting('retire')))
+  await w.until('settled', async () => !(await page.setting('absorb')))
   assert.equal(await page.setting('guestKey'), null)
   await context.close()
   await one.context.close()

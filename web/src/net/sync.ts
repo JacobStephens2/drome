@@ -9,7 +9,11 @@ import type { PreparedSync } from '../core/types'
 import { api, ApiError, type SyncBody, type SyncReply } from './api'
 import { authed, oneTab, session, SignedOut, Superseded } from './session'
 
-export type SyncStatus = { at: 'idle' } | { at: 'syncing' } | { at: 'error'; message: string }
+export type SyncStatus =
+  | { at: 'idle' }
+  | { at: 'syncing' }
+  /** `calm`: nothing to fix and nothing lost, so no alarm. */
+  | { at: 'error'; message: string; calm?: boolean }
 
 export const syncStatus = signal<SyncStatus>({ at: 'idle' })
 /** Milliseconds since 1970, this visit only. */
@@ -38,19 +42,22 @@ export interface Settled {
 }
 
 /** One round trip. Null when there is nothing to do: everything here was wiped
- *  on purpose and no new challenge has been started, so nothing is fetched back. */
+ *  on purpose and no new challenge has been started, so nothing is fetched back
+ *  until the person asks for it (`invited`). With a `full` account nothing is
+ *  handed over: it all stays queued here, and other devices' days still come. */
 export async function exchange(
   store: SyncStore,
   account: number,
   send: (body: SyncBody) => Promise<SyncReply>,
+  { invited = false, full = false }: { invited?: boolean; full?: boolean } = {},
 ): Promise<Settled | null> {
   const saved = await store.setting<Agreed>('syncAgreed')
   const agreed = saved?.account === account ? saved.challenge : null
-  if (agreed && !store.read.active_challenge()) return null
+  if (agreed && !invited && !store.read.active_challenge()) return null
 
   const begun = await store.write((call): { prepared: PreparedSync; active: string | null } | null => {
     const active = call.active_challenge()?.id ?? null
-    if (agreed && !active) return null // Another tab did the wiping.
+    if (agreed && !invited && !active) return null // Another tab did the wiping.
     return { prepared: call.prepare_sync({ context: String(account), limit: PUSH_LIMIT }), active }
   })
   if (!begun) return null
@@ -58,7 +65,7 @@ export async function exchange(
   const reply = await send({
     device_id: prepared.device_id,
     last_server_seq: prepared.last_server_seq,
-    events: prepared.events,
+    events: full ? [] : prepared.events,
     config: JSON.parse(prepared.config_json),
     ...(agreed && active && active !== agreed ? { replace_challenge_id: agreed } : {}),
   })
@@ -91,7 +98,7 @@ export async function exchange(
   return {
     applied,
     conflict: applied && conflict,
-    more: !applied || conflict || prepared.events.length >= PUSH_LIMIT || (reply.more ?? false),
+    more: !applied || conflict || (!full && prepared.events.length >= PUSH_LIMIT) || (reply.more ?? false),
   }
 }
 
@@ -108,6 +115,22 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let running: Promise<void> | null = null
 let again = false
 let failures = 0
+let invited = false
+
+/** Everything here was erased on purpose and the account still has its copy.
+ *  It stays there until the person asks for it or starts afresh. */
+export const copyLeft = signal(false)
+
+/** Fetches that copy. True when the days are here again. */
+export async function bringBack(): Promise<boolean> {
+  invited = true
+  try {
+    await syncNow()
+  } finally {
+    invited = false
+  }
+  return store.read.active_challenge() !== null
+}
 
 export function openSync(opened: SyncStore, on: Hooks): void {
   store = opened
@@ -142,6 +165,7 @@ export function stopSync(): void {
   timer = undefined
   again = false
   failures = 0
+  copyLeft.value = false
   syncStatus.value = { at: 'idle' }
   lastSyncedAt.value = null
 }
@@ -166,14 +190,29 @@ async function drain(): Promise<void> {
   } while (again)
 }
 
+/** The server's word for an account that holds all the entries it may. */
+const FULL = 'too_many_events'
+const CROWDED = 'too_many_challenges'
+
 async function rounds(): Promise<void> {
+  let full = false
   // A server that always says "more" must not keep this going for ever.
   for (let round = 0; round < 200; round++) {
     const account = session.value?.accountId
     if (account === undefined) return
     syncStatus.value = { at: 'syncing' }
-    const result = await exchange(store, account, (body) => authed((token) => api.sync(body, token)))
-    syncStatus.value = { at: 'idle' }
+    let result: Settled | null
+    try {
+      result = await exchange(store, account, (body) => authed((token) => api.sync(body, token)), { invited, full })
+    } catch (error) {
+      if (full || !(error instanceof ApiError && error.code === FULL)) throw error
+      full = true
+      continue
+    }
+    syncStatus.value = full
+      ? { at: 'error', calm: true, message: 'Your account is full. New entries stay safe in this browser.' }
+      : { at: 'idle' }
+    copyLeft.value = result === null
     if (!result) return
     if (result.applied) lastSyncedAt.value = Date.now()
     hooks.settled(result)
@@ -186,6 +225,11 @@ function failed(error: unknown): boolean {
   if (error instanceof Superseded || error instanceof SignedOut) {
     syncStatus.value = { at: 'idle' }
     return false
+  }
+  if (error instanceof ApiError && error.code === CROWDED) {
+    const message = 'Your account can’t hold another challenge. This one stays safe in this browser.'
+    syncStatus.value = { at: 'error', calm: true, message }
+    return true
   }
   const kind = error instanceof ApiError ? error.kind : null
   if (kind === 'not_entitled') hooks.lapsed()

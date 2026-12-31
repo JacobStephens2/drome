@@ -8,3 +8,5 @@
 .account-sync.bad { color: var(--miss-text); }
 .account-delete { color: var(--miss-text); }
 .account-have { padding-top: var(--s); }
+.account-back { display: flex; flex-direction: column; gap: var(--s); }
+.account-back .btn { font-size: 16px; padding-inline: var(--s); }

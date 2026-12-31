@@ -86,7 +86,8 @@ function answer(method: string, path: string, body: Record<string, unknown>): un
         group_pass: { enabled: true, price_cents: 1900, currency: 'usd', free_members: 5, max_members: 100 },
         seasons: [],
       }
-    case `GET invites/${CODE}`:
+    case 'POST invites':
+      if (body.code !== CODE) throw new Refusal(404, 'not_found')
       return { group_name: 'The early birds', organizer_name: 'Maya', member_count: 3, season: null, start_date: null, full: false }
     case 'POST auth/guest':
     case 'POST auth/refresh':

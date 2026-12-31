@@ -2,24 +2,12 @@
 // back after the browser cleared everything, and starting over on purpose.
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
-import { steps, world } from './people.mjs'
+import { clearStorage, steps, world } from './people.mjs'
 
 let w
 before(async () => void (w = await world()))
 after(() => w?.close())
 const { today, started, backUp, email } = steps(() => w)
-
-/** What Safari does to a site nobody opened for a week. Cookies stay. */
-async function clearStorage(context) {
-  const page = await context.newPage()
-  await page.goto(`${w.site.url}/healthz`)
-  await page.evaluate(async () => {
-    localStorage.clear()
-    for (const { name } of await indexedDB.databases())
-      await new Promise((ok) => (indexedDB.deleteDatabase(name).onsuccess = ok))
-  })
-  await page.close()
-}
 
 test('one tap backs up, and the days come back after the browser clears everything', async () => {
   const { context, page } = await started(2)
@@ -30,7 +18,7 @@ test('one tap backs up, and the days come back after the browser clears everythi
   const before = (await page.setting('syncAgreed')).challenge
   await page.close()
 
-  await clearStorage(context)
+  await clearStorage(context, w)
   const back = await w.open(context)
   await back.see('Welcome back. Your days are safe.')
   await today(back)

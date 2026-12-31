@@ -29,7 +29,7 @@ async function organizer(name = 'Night Owls') {
 const groupOf = async (page) => (await page.setting('groups')).groups[0]
 const fill = async (code, n) => {
   for (let i = 0; i < n; i++)
-    await w.call('POST', '/groups/join', await w.friend(`${code}-${i}`), { invite_code: code, display_name: `Friend ${i + 1}` })
+    await w.call('POST', '/groups/join', await w.friend(`${code}-${i}`), { invite_code: code, display_name: `Friend ${i + 1}`, can_wait: true })
 }
 
 test('a group without an account: create, share, nudge, leave', async () => {

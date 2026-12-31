@@ -268,6 +268,12 @@ export async function acceptInvite(code: string, name: string, facts: InviteFact
   return saved.value ? 'started' : 'joined'
 }
 
+/** Signed out: nothing is left to carry out. */
+export function stopJoins(): void {
+  clearTimeout(retry)
+  tries = 0
+}
+
 let retry: ReturnType<typeof setTimeout> | undefined
 let tries = 0
 
@@ -277,10 +283,13 @@ export async function settleJoins(): Promise<void> {
   clearTimeout(retry)
   const store = await storeReady
   let left = false
+  const waiting = async (code: string) =>
+    ((await store.setting<PendingJoin[]>('pendingJoins')) ?? []).some((join) => join.code === code)
   await oneTab('join', async () => {
     for (const join of (await store.setting<PendingJoin[]>('pendingJoins')) ?? []) {
       try {
-        await ensureAccount()
+        if (!(await waiting(join.code))) continue // Signed out meanwhile.
+        await ensureAccount(() => waiting(join.code))
         const reply = await authed((token) => api.joinGroup(join.code, join.name, token))
         await joined(join, reply.start_date, reply.season)
         notice.value =
@@ -292,6 +301,7 @@ export async function settleJoins(): Promise<void> {
               }
       } catch (error) {
         if (isTransient(error) || error instanceof Superseded || error instanceof SignedOut) {
+          if (!(await waiting(join.code))) continue
           left = true
           if (tries === 0)
             notice.value = {

@@ -6,9 +6,9 @@
 import { signal } from '@preact/signals'
 import { useEffect, useState } from 'preact/hooks'
 import { challenge } from '../model'
-import { deleteAccount, entitlement, signOut } from '../net/account'
+import { bringDaysBack, deleteAccount, entitlement, signOut } from '../net/account'
 import { session } from '../net/session'
-import { lastSyncedAt, syncStatus } from '../net/sync'
+import { copyLeft, lastSyncedAt, syncStatus } from '../net/sync'
 import { relativeTime } from '../setup'
 import { Icon } from '../ui/Icon'
 import { Dialog, Sheet } from '../ui/Sheet'
@@ -84,13 +84,46 @@ export function HaveDays({ class: name }: { class: string }) {
 export const onHomeScreen = (): boolean =>
   matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true
 
+/** On the same screen after starting over while signed in: the account still
+ *  has its copy, and this is the way back to it. */
+export function BringBack() {
+  const [busy, setBusy] = useState(false)
+  if (!copyLeft.value && !busy) return null
+  return (
+    <div class="account-back">
+      <button
+        type="button"
+        class="btn outline"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true)
+          void bringDaysBack().finally(() => setBusy(false))
+        }}
+      >
+        {busy ? 'Fetching your days…' : 'Bring back the days in your account'}
+      </button>
+      <p class="foot">
+        You’re still signed in, and your account has the days from before you started over. If you start Day 1 instead,
+        the new challenge takes their place there.
+      </p>
+    </div>
+  )
+}
+
 function HaveDaysSheet({ onClose }: { onClose: () => void }) {
   const who = session.value
   const status = syncStatus.value
   return (
     <Sheet title="I already have days" onClose={onClose} class="account">
       <div class="stack account-have">
-        {who ? (
+        {who && copyLeft.value ? (
+          <>
+            <BringBack />
+            <button type="button" class="btn quiet small" onClick={() => void signOut()}>
+              Use a different email
+            </button>
+          </>
+        ) : who ? (
           <div role="status">
             <strong>
               {status.at === 'error'
@@ -233,7 +266,7 @@ function SyncLine() {
   const status = syncStatus.value
   const last = lastSyncedAt.value
   return (
-    <span class={`value account-sync ${status.at === 'error' ? 'bad' : ''}`} role="status">
+    <span class={`value account-sync ${status.at === 'error' && !status.calm ? 'bad' : ''}`} role="status">
       {status.at === 'syncing'
         ? 'Syncing…'
         : status.at === 'error'

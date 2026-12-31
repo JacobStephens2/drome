@@ -67,7 +67,7 @@ export async function world(env = {}) {
   }
   /** Someone on an iPhone. */
   const friend = async (key) => (await call('POST', '/auth/dev', null, { account_key: key })).access_token
-  const group = (token, about = {}) => call('POST', '/groups', token, { name: 'Morning Crew', display_name: 'Ana', ...about })
+  const group = (token, about = {}) => call('POST', '/groups', token, { name: 'Morning Crew', display_name: 'Ana', can_wait: true, ...about })
 
   /** A browser of its own: another person, or the same one elsewhere. */
   const person = (options = {}) =>
@@ -82,9 +82,11 @@ export async function world(env = {}) {
     page.tap = (name, exact = false) => page.getByRole('button', { name, exact }).first().click()
     page.go = (name) => page.getByRole('tab', { name }).click()
     page.see = (text) => page.getByText(text).first().waitFor()
-    /** Closes every sheet, the top one first. */
+    /** Closes every sheet, the top one first. A sheet is in the page a moment
+     *  before it opens, and Chromium ignores an Escape in the instant it does,
+     *  so this presses until none is left. */
     page.closeAll = async () => {
-      for (let left = await page.locator('dialog[open]').count(); left > 0; left--) {
+      for (let tries = 0; tries < 8 && (await page.locator('dialog').count()) > 0; tries++) {
         await page.keyboard.press('Escape')
         await page.waitForTimeout(250)
       }
@@ -122,6 +124,15 @@ export async function world(env = {}) {
     db.exec('PRAGMA busy_timeout = 2000; UPDATE email_code_limit SET resend_after_epoch = 0')
     db.close()
   }
+  /** Fills an account to the last entry the server allows. */
+  const fill = (account, events) => {
+    const db = new DatabaseSync(join(dir, 'server.db'))
+    db.exec(`PRAGMA busy_timeout = 2000;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${events})
+      INSERT INTO event (account_id, uuid, server_seq, device_id, challenge_id, logged_at_epoch, tz_offset_secs, effective_date, kind, payload, schema_version)
+      SELECT ${account}, 'fill-' || i, -i, 'fill', 'fill', 0, 0, '2026-01-01', 'diet_ok', '{}', 1 FROM n`)
+    db.close()
+  }
   /** The code the server would have emailed. */
   const mailed = (email) =>
     until(`a code for ${email}`, () => [...log.matchAll(new RegExp(`login code for ${email}: (\\d{6})`, 'g'))].at(-1)?.[1])
@@ -157,7 +168,7 @@ export async function world(env = {}) {
     }
     rmSync(dir, { recursive: true, force: true })
   }
-  return { dir, api, site, call, friend, group, person, open, join: join_, mailed, noWait, paid, until, close, log: () => log }
+  return { dir, api, site, call, friend, group, person, open, join: join_, mailed, noWait, fill, paid, until, close, log: () => log }
 }
 
 /** Dummies: nothing in these tests ever reaches Stripe. */
@@ -203,4 +214,16 @@ export function steps(world) {
     await page.getByPlaceholder('6-digit code').pressSequentially(await world().mailed(address))
   }
   return { today, diet, started, backUp, email }
+}
+
+/** What Safari does to a site nobody opened for a week. Cookies stay. */
+export async function clearStorage(context, w) {
+  const page = await context.newPage()
+  await page.goto(`${w.site.url}/healthz`)
+  await page.evaluate(async () => {
+    localStorage.clear()
+    for (const { name } of await indexedDB.databases())
+      await new Promise((ok) => (indexedDB.deleteDatabase(name).onsuccess = ok))
+  })
+  await page.close()
 }

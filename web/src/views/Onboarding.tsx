@@ -36,7 +36,7 @@ import {
 import { Icon } from '../ui/Icon'
 import { Jerome } from '../ui/Jerome'
 import { Sheet } from '../ui/Sheet'
-import { HaveDays, onHomeScreen } from './Account'
+import { BringBack, HaveDays, onHomeScreen } from './Account'
 import { BackfillView } from './Backfill'
 import { Restore } from './ExportBackup'
 import './Onboarding.css'
@@ -272,6 +272,7 @@ function Intro() {
           }}
         />
         <p class="foot">Day 1 is today. Free, no account. Change anything later.</p>
+        <BringBack />
         {onHomeScreen() && <HaveDays class="btn outline" />}
       </div>
       <div class="onboarding-ways">

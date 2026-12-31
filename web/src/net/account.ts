@@ -11,12 +11,13 @@ import { inviteLink } from '../route'
 import { shareLink } from '../views/ShareCard'
 import { api, ApiError, explain, type AuthReply, type Entitlement } from './api'
 import { startCounts } from './counts'
-import { forgetGroups, myGroups, refreshGroupsAndNudges, settleJoins, showKeptGroups } from './groups'
+import { forgetGroups, myGroups, refreshGroupsAndNudges, settleJoins, showKeptGroups, stopJoins } from './groups'
 import { alertNotice, notice } from './notice'
 import {
   authed,
   clearSession,
   ensureAccount,
+  forgetGuest,
   install,
   noteEmail,
   openSession,
@@ -27,7 +28,7 @@ import {
   SignedOut,
   Superseded,
 } from './session'
-import { openSync, stopSync, syncNow, syncPending, syncSoon } from './sync'
+import { bringBack, openSync, stopSync, syncStatus, syncNow, syncPending, syncSoon } from './sync'
 
 declare const __PREVIEW__: boolean
 
@@ -68,7 +69,7 @@ async function open(opened: Store): Promise<void> {
       if (!more) {
         welcoming = false
         switching = false
-        void retireGuest()
+        void absorbGuest()
       }
       refreshGroupsAndNudges()
     },
@@ -99,6 +100,7 @@ async function open(opened: Store): Promise<void> {
       }
     },
   })
+  void forgetGuest().catch(() => undefined)
   if (session.value) began()
   else if (!model.challenge.value && !__PREVIEW__) await recover()
   if (await store.setting('pendingJoins')) void settleJoins()
@@ -125,7 +127,10 @@ function clearAccount(): void {
   entitlement.value = null
   awaitingCodeFor.value = null
   emailTaken.value = null
-  if (!session.value) forgetGroups()
+  if (!session.value) {
+    forgetGroups()
+    stopJoins()
+  }
 }
 
 function localChange(): void {
@@ -147,6 +152,7 @@ export function onForeground(): void {
 }
 
 function back(): void {
+  void forgetGuest().catch(() => undefined)
   void syncNow()
   refreshGroupsAndNudges(true)
   void store.setting('pendingJoins').then((joins) => joins && settleJoins())
@@ -167,6 +173,16 @@ async function fetchEntitlement(): Promise<void> {
 export async function keepSafe(): Promise<void> {
   await ensureAccount()
   await syncNow()
+}
+
+/** After starting over: fetches the copy the account still has. */
+export async function bringDaysBack(): Promise<void> {
+  if (await bringBack()) notice.value = { title: 'Your days are back', brief: true }
+  else if (syncStatus.value.at === 'error')
+    alertNotice.value = {
+      title: 'Couldn’t fetch your days',
+      message: 'They’re still in your account. Check your connection and try again.',
+    }
 }
 
 // MARK: email
@@ -238,34 +254,30 @@ async function signIn(email: string, code: string): Promise<boolean> {
     }
     return false
   }
-  await become(reply, email)
+  // Nothing here: signing in is asking for what the account has, also after
+  // starting over.
+  await become(reply, email, model.challenge.value ? {} : { syncAgreed: undefined })
   return true
 }
 
 const become = (reply: AuthReply, email: string, also: Record<string, unknown> = {}) =>
-  install(reply, { email, guest: false }, { guestKey: undefined, ...also }).then(
-    // Or the next cleared storage would bring back the guest instead.
-    () => void api.forget().catch(() => undefined),
+  // The cookie goes too, or the next cleared storage would bring back the guest.
+  install(reply, { email, guest: false }, { guestKey: undefined, forgetCookie: true, ...also }).then(
+    () => void forgetGuest().catch(() => undefined),
   )
 
 /** Opens the account that already has the address, with the days here saved to
- *  a file first. Groups joined from this browser come along, and the guest
- *  account is taken down once everything has moved. */
+ *  a file first. The guest's groups come along (`absorbGuest`). */
 export async function switchToTaken(): Promise<boolean> {
   const taken = emailTaken.value
   if (!taken) return false
   try {
     if (model.challenge.value && !(await exportFile('backup'))) return false
-    const joins = myGroups.value.map((group) => ({
-      code: group.invite_code,
-      name: group.my_display_name ?? '',
-      challenge: null,
-    })).filter((join) => join.name)
     const reply = await api.verifyCode(taken.email, taken.code)
     switching = true
-    const retire = await store.setting<string>('guestKey')
-    await become(reply, taken.email, { retire, ...(joins.length ? { pendingJoins: joins } : {}) })
-    if (joins.length) void settleJoins()
+    const key = await store.setting<string>('guestKey')
+    await become(reply, taken.email, key ? { absorb: { account: reply.account_id, key } satisfies Absorb } : {})
+    void absorbGuest()
     return true
   } catch (error) {
     switching = false
@@ -274,30 +286,37 @@ export async function switchToTaken(): Promise<boolean> {
   }
 }
 
-/** Deletes the guest account this browser moved out of, so it does not stay in
- *  its groups as a second person who never logs. Waits for the days and the
- *  groups to have arrived in the new account. */
-async function retireGuest(): Promise<void> {
-  const key = await store.setting<string>('retire')
-  if (!key || !session.value || (await store.setting('pendingJoins'))) return
+interface Absorb {
+  account: number
+  key: string
+}
+
+/** Has the server move the guest's places in groups here and end the guest
+ *  account. Noted in the same save as the sign-in and done again until the
+ *  server has answered, so a lost connection never leaves the person twice in
+ *  a group. */
+async function absorbGuest(): Promise<void> {
+  const guest = await store.setting<Absorb>('absorb')
+  if (!guest || guest.account !== session.value?.accountId) return
   try {
-    const old = await api.guest(key)
-    if (old.account_id !== session.value.accountId) await api.deleteAccount(old.access_token)
-    await store.setSetting('retire', undefined)
-    refreshGroupsAndNudges(true)
-  } catch {
-    // Again after the next sync.
+    await authed((token) => api.absorbGuest(guest.key, token))
+  } catch (error) {
+    // `not_found`: an earlier try got through and its answer was lost. The
+    // other two mean there is nothing to move. Anything else is tried again.
+    const over = ['not_found', 'same_account', 'not_a_guest']
+    if (!(error instanceof ApiError && over.includes(error.code))) return
   }
+  await store.setSetting('absorb', undefined)
+  refreshGroupsAndNudges(true)
 }
 
 // MARK: leaving
 
 /** Stops syncing. Every day stays in this browser. */
 export async function signOut(): Promise<void> {
-  const guest = session.value?.guest
   try {
-    await clearSession({ keepSafe: 'never' })
-    if (guest) void api.forget().catch(() => undefined)
+    await clearSession({ keepSafe: 'never', forgetCookie: true })
+    void forgetGuest().catch(() => undefined)
     clearAccount()
   } catch (error) {
     failed('Couldn’t sign out', error)
@@ -318,7 +337,8 @@ export async function deleteAccount(): Promise<void> {
     return
   }
   // The days here belong to nobody now; the next account may have them.
-  await clearSession({ dataOwner: undefined, guestKey: undefined, syncAgreed: undefined, pendingJoins: undefined, keepSafe: 'never' })
+  await clearSession({ dataOwner: undefined, guestKey: undefined, syncAgreed: undefined, keepSafe: 'never', forgetCookie: true })
+  void forgetGuest().catch(() => undefined)
   clearAccount()
 }
 
