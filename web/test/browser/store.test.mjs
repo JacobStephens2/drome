@@ -3,7 +3,7 @@
 //   a half-made change is never there, and two tabs never lose each other's.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -37,11 +37,12 @@ after(() => server.close())
 
 const profile = () => mkdtempSync(join(tmpdir(), 'drome-store-'))
 const launch = (dir) => chromium.launchPersistentContext(dir)
-const open = async (context) => {
+const open = async (context, expectDays = false) => {
   const page = await context.newPage()
+  page.on('console', (message) => (page.said ??= []).push(message.text()))
   await page.goto(url)
   await page.waitForFunction(() => window.open_)
-  await page.evaluate(async () => void (await window.open_()))
+  await page.evaluate(async (expectDays) => void (await window.open_(expectDays)), expectDays)
   return page
 }
 const start = (page) =>
@@ -65,6 +66,25 @@ function kill(dir) {
   const { stdout } = spawnSync('pgrep', ['-f', dir], { encoding: 'utf8' })
   const pids = stdout.trim().split('\n').filter(Boolean).map(Number)
   for (const pid of pids) try { process.kill(pid, 'SIGKILL') } catch {}
+}
+
+/** What a browser that has lost its days has on disk, and whether they come back. */
+async function autopsy(dir, context, page) {
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile() && /indexeddb/i.test(f.parentPath))
+    .map((f) => join(f.parentPath, f.name))
+  const report = {
+    said: page?.said,
+    durable: await page?.evaluate(() => window.store?.durable).catch(String),
+    files: files.map((f) => `${f.slice(dir.length)} ${statSync(f).size}`),
+    logs: files.filter((f) => /\/LOG(\.old)?$/.test(f)).map((f) => readFileSync(f, 'utf8').slice(-1500)),
+  }
+  await context?.close().catch(() => {})
+  await new Promise((r) => setTimeout(r, 3000))
+  context = await launch(dir)
+  report.openedAgain = await open(context, true).then(total).catch(String)
+  await context.close().catch(() => {})
+  return report
 }
 
 test('a refused call and a failed group of calls leave nothing behind', async () => {
@@ -103,12 +123,13 @@ test('killed at any moment, every reported log survives', async () => {
   const life = async (name) => {
     const dir = profile()
     let context
+    let page
     let round = 0
     let saved = 0
     const listen = () => context.exposeBinding('reported', (_source, n) => void (saved = n))
     try {
       context = await launch(dir)
-      let page = await open(context)
+      page = await open(context)
       await start(page)
       await listen()
       for (; round < rounds && !failed; round++) {
@@ -127,7 +148,7 @@ test('killed at any moment, every reported log survives', async () => {
         await context.close().catch(() => {})
         context = await launch(dir)
         await listen()
-        page = await open(context)
+        page = await open(context, true)
         const found = await total(page)
         assert.ok(found >= saved, `LOST A LOG: reported ${saved}, found ${found}`)
       }
@@ -135,6 +156,7 @@ test('killed at any moment, every reported log survives', async () => {
     } catch (error) {
       // Said at once: a run that is cut short prints no summary.
       console.error(`browser ${name}, kill ${round}, reported ${saved}:`, error)
+      console.error(JSON.stringify(await autopsy(dir, context, page).catch(String), null, 1))
       failed ??= error
     } finally {
       kill(dir)
