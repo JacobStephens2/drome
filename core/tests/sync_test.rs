@@ -947,3 +947,29 @@ fn delayed_conflict_response_preserves_newer_winner_config() {
         .unwrap();
     assert_eq!(book(&loser), "The newer book");
 }
+
+/// Starting the next challenge while a sync of the last one is on its way:
+/// the answer, stamped by an edit made earlier, must not bring the old one back.
+#[test]
+fn a_new_challenge_outlives_an_answer_already_on_its_way() {
+    let (_dir, store) = store_a();
+    store
+        .set_current_book("Dune".into(), at("2026-09-04", 8, 0))
+        .expect("edit the old challenge");
+    let on_its_way = store.prepare_sync(CTX.into(), 500).expect("prepare");
+
+    let next = store
+        .create_challenge(challenge_cfg("2026-09-05", at("2026-09-05", 8, 0)))
+        .expect("the next challenge");
+    let stamped = store.prepare_sync(CTX.into(), 500).expect("prepare");
+    let config: serde_json::Value = serde_json::from_str(&stamped.config_json).unwrap();
+    assert_eq!(config["challenge"]["challenge"]["id"], next.id.as_str());
+    assert_eq!(
+        config["challenge"]["updated_at_epoch"],
+        at("2026-09-05", 8, 0).epoch_secs
+    );
+
+    apply_config(&store, on_its_way.config_json);
+    let active = store.active_challenge().expect("read").expect("active");
+    assert_eq!(active.id, next.id);
+}

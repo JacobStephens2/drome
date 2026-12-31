@@ -31,6 +31,8 @@ jsonwebtoken = "9"
 # Session-token hashing at rest + random token bytes.
 sha2 = "0.10"
 rand = "0.8"
+# Stripe webhook signatures (HMAC-SHA256, constant-time comparison).
+hmac = "0.12"
 # JWKS fetch for the production Apple verifier (a pure-sync client with no
 # async runtime, so it is safe to call from an Axum handler; tests inject a
 # mock JWKS and never touch the network).

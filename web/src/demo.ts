@@ -1,16 +1,16 @@
 // Preview builds only: a store in the middle of a challenge, made through the
 // real core, like the iPhone's -drome-demo-seed (ios/Drome/DebugLaunch.swift).
-// `#demo` = Day 14 half done, `#demo=N` = Day N.
+// `#demo` = Day 14 half done, `#demo=N` = Day N. Replaces what is there.
 
 import { addDays, now, wallDate } from './core/clock'
 import type { Store } from './core/store'
 
 export async function seedDemo(store: Store, day: number): Promise<void> {
-  if (store.read.active_challenge()) return
   const at = now()
   const noon = (back: number) => ({ ...at, epoch_secs: at.epoch_secs - back * 86_400 })
   const today = wallDate(at)
   await store.write((call) => {
+    call.reset_all_data()
     call.create_challenge({
       challenge: {
         ruleset: 'flexible',

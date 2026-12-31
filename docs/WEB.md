@@ -90,6 +90,19 @@ All JSON, all under `/v1`, same auth and error shape as PHASE2.md.
   opens. Off unless `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and `GROUP_PASS_ENABLED=1` are
   all set; while it is off groups have no limit. Groups made while it was off never need one.
   A refund never removes people from a running group. Never sold inside the iPhone app.
+  The 100-person cap holds even while the pass is off: the 101st waits. `pass.needed` means
+  "this group must pay to go past five", not "someone is waiting". Waiting people get their group
+  in a separate `waiting` list of `GET /v1/groups`, so an older app never lists a group it cannot
+  open. If the organizer leaves, the longest-standing member takes over. The webhook works
+  whenever its secret is set, so payments under way still count. Payment rows (Stripe ids, group
+  id, amount; no account) outlive a deleted group.
+- **Season groups** always start on the season's date.
+- **Codes to branch on, not the status alone:** 401 `bad_code` and `recent_auth_required` do not
+  mean the session has ended.
+- **New guests per address:** 100 at once, then one every 30 seconds; known keys are free.
+- **A new challenge** made on purpose (`replace_challenge_id`), or any running one when the
+  account's has finished, becomes the active one, and the other devices follow. What a second
+  device logs under the old challenge before it hears stays with that challenge.
 - **Counts** live in `daily_count(day, event, n)`: `link_open`, `join`, `start`, `first_log`,
   `day7`, `day30`, `day75`, and seconds-to-Day-1 in buckets. `drome-server stats` prints them.
   No person, device or address is attached. The privacy page says so.

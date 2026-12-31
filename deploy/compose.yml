@@ -25,7 +25,15 @@ services:
       DROME_TRUSTED_PROXY_IP: ${DROME_TRUSTED_PROXY_IP:?set the Apache peer IP as seen by the container}
       BETA_ALL_ENTITLED: ${BETA_ALL_ENTITLED:-true}
       # DROME_DEV_AUTH is intentionally NEVER set here: the dev auth route must
-      # not exist in production (docs/PHASE2.md).
+      # not exist in production (docs/PHASE2.md). The same goes for
+      # DROME_INSECURE_COOKIES (docs/WEB.md).
+      #
+      # Optional, read from .env through env_file above (see .env.template):
+      # DROME_PUBLIC_URL, DROME_SEASONS, GROUP_PASS_ENABLED, GROUP_PASS_CENTS,
+      # STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET. After changing them, run
+      # `docker compose up -d` in /srv/drome.
+      #
+      # Totals: docker compose exec drome-server drome-server stats
     volumes:
       - ./data/drome:/data/drome
     ports:

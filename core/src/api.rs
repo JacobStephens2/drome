@@ -401,6 +401,11 @@ impl DromeStore {
         let id = Uuid::new_v4().to_string();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE challenge SET active = 0 WHERE active = 1", [])?;
+        // The stamps describe the previous challenge's settings. Kept, they
+        // would date this one's too early and a sync already on its way could
+        // bring the old challenge back; without them it counts from its own
+        // created_at (sync::config_stamp).
+        tx.execute("DELETE FROM config_meta", [])?;
         tx.execute(
             "INSERT INTO challenge (id, created_at_epoch, created_tz_offset_secs, ruleset,
                  start_date, length_days, day_cutoff_minutes, waking_start_minutes,

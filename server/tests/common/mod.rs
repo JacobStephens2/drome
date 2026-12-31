@@ -1,5 +1,9 @@
 //! Shared test scaffolding: an in-process server (mock JWKS), signed Apple
-//! identity tokens, and a JSON request helper over `tower::ServiceExt`.
+//! identity tokens, a JSON request helper over `tower::ServiceExt`, and real
+//! client stores to sync against it.
+
+// Each test binary uses its own part of this module.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -7,15 +11,19 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
+use drome_core::{
+    DromeStore, LocalInstant, NewChallenge, PreparedSync, RulesetKind, SyncOutcome,
+    SyncResponseChanges,
+};
 use drome_server::email::EmailSender;
 use drome_server::error::ApiError;
 use drome_server::jwks::{Jwk, JwtAppleVerifier, StaticJwksProvider};
 use drome_server::{build_router, db, AppState, Clock};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -324,12 +332,19 @@ pub async fn json_request_with_body(
 }
 
 async fn json_response(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let (status, _, value) = full_response(app, request).await;
+    (status, value)
+}
+
+/// Sends any request and also returns the response headers.
+pub async fn full_response(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Value) {
     let response = app
         .clone()
         .oneshot(request)
         .await
         .expect("oneshot response");
     let status = response.status();
+    let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .expect("read body");
@@ -338,5 +353,101 @@ async fn json_response(app: &Router, request: Request<Body>) -> (StatusCode, Val
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
-    (status, value)
+    (status, headers, value)
+}
+
+pub const TZ: i32 = -18_000;
+pub const GALLON_ML: i64 = 3_785;
+pub const CTX: &str = "acct";
+
+// --- client-store helpers --------------------------------------------------
+
+pub struct Client {
+    _dir: TempDir,
+    pub store: Arc<DromeStore>,
+}
+
+pub fn new_client() -> Client {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir
+        .path()
+        .join("client.sqlite")
+        .to_string_lossy()
+        .into_owned();
+    let store = DromeStore::open(path).expect("open client store");
+    Client { _dir: dir, store }
+}
+
+pub fn at(date: &str, hour: i64, minute: i64) -> LocalInstant {
+    let d = drome_core::time::parse_date(date).expect("test date");
+    let wall =
+        drome_core::time::wall_secs_at_midnight(d).expect("in range") + hour * 3_600 + minute * 60;
+    LocalInstant {
+        epoch_secs: wall - i64::from(TZ),
+        tz_offset_secs: TZ,
+    }
+}
+
+pub fn challenge_cfg(start_date: &str, created_at: LocalInstant) -> NewChallenge {
+    NewChallenge {
+        ruleset: RulesetKind::Flexible,
+        start_date: start_date.into(),
+        length_days: 75,
+        day_cutoff_minutes: 240,
+        waking_start_minutes: 420,
+        waking_end_minutes: 1320,
+        initial_water_goal_ml: GALLON_ML,
+        diet_description: Some("no sweets, no alcohol".into()),
+        current_book: Some("Deep Work".into()),
+        created_at,
+    }
+}
+
+pub fn sync_request_body(prepared: &PreparedSync) -> Value {
+    let config: Value = serde_json::from_str(&prepared.config_json).expect("config json");
+    json!({
+        "device_id": prepared.device_id,
+        "last_server_seq": prepared.last_server_seq,
+        "events": prepared.events,
+        "config": config,
+    })
+}
+
+/// One full sync round-trip for a client store against the server, returning
+/// the parsed response so tests can inspect wire fields and conflicts.
+pub async fn sync(app: &Router, token: &str, store: &DromeStore) -> Value {
+    sync_replacing(app, token, store, None).await
+}
+
+/// `sync`, starting the store's challenge in place of `replace` when given.
+pub async fn sync_replacing(
+    app: &Router,
+    token: &str,
+    store: &DromeStore,
+    replace: Option<&str>,
+) -> Value {
+    let prepared = store
+        .prepare_sync(CTX.into(), 10_000)
+        .expect("prepare sync");
+    let mut body = sync_request_body(&prepared);
+    if let Some(id) = replace {
+        body["replace_challenge_id"] = json!(id);
+    }
+    let (status, resp) = json_request(app, "POST", "/v1/sync", Some(token), body).await;
+    assert_eq!(status, StatusCode::OK, "sync failed: {resp}");
+
+    let changes = SyncResponseChanges {
+        acked_uuids: serde_json::from_value(resp["acked_uuids"].clone()).expect("acked"),
+        config_json: resp["config"].to_string(),
+        winner_challenge_id: resp["active_challenge_conflict"]["winner_challenge_id"]
+            .as_str()
+            .map(str::to_owned),
+        events: serde_json::from_value(resp["events"].clone()).expect("pulled events"),
+        new_last_server_seq: resp["new_last_server_seq"].as_i64().expect("new seq"),
+    };
+    let result = store
+        .apply_sync_response(prepared.local_context, changes)
+        .expect("apply sync response");
+    assert_eq!(result.outcome, SyncOutcome::Applied);
+    resp
 }

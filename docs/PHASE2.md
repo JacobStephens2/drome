@@ -70,7 +70,9 @@ projections never sync, they recompute.
   A failed exchange rolls back its writes so the device can retry.
 - **One active challenge per account** (server-enforced): the first exchange to
   commit an active challenge wins, even when another request authenticated
-  before that commit. A later exchange pushing a different active challenge
+  before that commit. Two exceptions let a person start again: a request that names
+  the challenge it replaces, and a running challenge when the account's active one
+  has finished (docs/WEB.md). A later exchange pushing a different active challenge
   acknowledges its events and stores the challenge as archived (`sync_conflict`
   label). The response carries
   `active_challenge_conflict { archived_challenge_id, winner_challenge_id }`
@@ -177,6 +179,7 @@ projections never sync, they recompute.
   `POST /v1/sync` (push+pull in one round-trip), `POST /v1/groups`,
   `POST /v1/groups/join`, `GET /v1/groups/:id` (member day states),
   `POST /v1/groups/:id/nudge`, `GET /v1/entitlement`.
+  Routes for Drome in the browser (guests, invites, group pass, counts): [WEB.md](WEB.md) "Server additions".
 - Tests: auth (JWKS mocked), sync round-trip incl. dedup/replay/two-device merge,
   one-active-challenge conflict, group visibility (member vs non-member), entitlement
   gate on/off. Same bar as the core: fmt, clippy -D warnings, all green in CI.
