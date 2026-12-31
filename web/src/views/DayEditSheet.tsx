@@ -10,7 +10,7 @@ import { flOz, type DayDate, type DayState, type RevocableTask, type ShareCardDa
 import * as model from '../model'
 import { Icon } from '../ui/Icon'
 import { Sheet } from '../ui/Sheet'
-import { ConfirmUnmark, DayPictures, useDayPhotos } from './Photo'
+import { DayPictures, useDayPhotos, useUnmarkPhoto } from './Photo'
 import { PourLog } from './PourLog'
 import { ShareCardSheet } from './ShareCard'
 import { outdoorSlotEntry, secondSlotEntry, SLOT_MINUTES } from './slots'
@@ -63,7 +63,7 @@ export function DayEditSheet({ date, onClose }: { onClose: () => void; date: Day
 
 function Tasks({ date, day, pours }: { date: DayDate; day: DayState; pours: WaterLogEntry[] }) {
   const oneAtATime = useOneAtATime()
-  const [asking, setAsking] = useState(false)
+  const [unmarkPhoto, photoQuestion] = useUnmarkPhoto(date)
   const photos = useDayPhotos(date, day.revocable.photo)
 
   const log = (job: () => Promise<unknown>) => () => void oneAtATime(job)
@@ -140,11 +140,11 @@ function Tasks({ date, day, pours }: { date: DayDate; day: DayState; pours: Wate
           done={day.photo_done}
           button="Taken"
           onLog={log(() => model.logPhotoDone(date))}
-          onUnmark={photos.here.length ? () => setAsking(true) : unmark('Photo', day.revocable.photo)}
+          onUnmark={day.revocable.photo ? log(unmarkPhoto) : undefined}
         />
         <DayPictures date={date} photos={photos} label={`Progress photo, day ${day.day_index}`} />
       </div>
-      {asking && <ConfirmUnmark date={date} onDone={() => setAsking(false)} />}
+      {photoQuestion}
     </>
   )
 }

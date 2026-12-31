@@ -204,6 +204,26 @@ test('photo: attached upright, small, with its place removed; replaced and delet
   assert.equal(await page.evaluate(() => window.urls), 1, 'only the download’s address is still waiting to be freed')
 }))
 
+test('photo: no tap deletes a picture without asking, on the board or in the day editor', on({}, async (page) => {
+  const open = () => page.locator('dialog').last()
+  await sheet(page, 'photo')
+  await attach(page, 'Attach today’s photo', 'a.jpg', 'image/jpeg', await phoneJpeg(page, 60, 40))
+  await page.getByText('Photo done today').waitFor()
+  await page.evaluate(() => test.close())
+  await page.locator('dialog').waitFor({ state: 'detached' })
+  await button(page, 'Un-mark photo for today').click()
+  await open().getByRole('button', { name: 'Keep it' }).click()
+  assert.equal((await stored(page)).length, 1)
+  assert.equal((await day(page)).photo_done, true)
+
+  await page.evaluate(() => test.tab('history'))
+  await button(page, /^Day 14, today/).click()
+  await button(page, 'Un-mark, progress photo, for this day').click()
+  await open().getByRole('button', { name: 'Delete the picture' }).click()
+  await button(page, 'Taken, progress photo, for this day').waitFor()
+  assert.deepEqual(await stored(page), [])
+}))
+
 test('photo: a new picture on a finished day is not a second finish', on({}, async (page) => {
   await page.evaluate(async () => {
     const m = test.model

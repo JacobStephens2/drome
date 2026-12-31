@@ -2,6 +2,7 @@
 // a true toggle, and a picture to go with it if you like. Also the parts the
 // day editor shows for any other day.
 
+import type { ComponentChildren } from 'preact'
 import { useEffect, useMemo, useState } from 'preact/hooks'
 import type { StoredPhoto } from '../core/store'
 import type { DayDate } from '../core/types'
@@ -24,7 +25,7 @@ export function PhotoSheet({ onClose }: { onClose: () => void }) {
   const hasPicture = photos.here.length > 0
   const [problem, setProblem] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
-  const [asking, setAsking] = useState(false)
+  const [unmark, question] = useUnmarkPhoto()
   const oneAtATime = useOneAtATime()
 
   const attach = (file: File) =>
@@ -64,7 +65,7 @@ export function PhotoSheet({ onClose }: { onClose: () => void }) {
             <button
               type="button"
               class="photo-unmark"
-              onClick={() => (hasPicture ? setAsking(true) : oneAtATime(() => model.revokeTask('Photo')))}
+              onClick={() => oneAtATime(unmark)}
             >
               Un-mark today’s photo
             </button>
@@ -85,7 +86,7 @@ export function PhotoSheet({ onClose }: { onClose: () => void }) {
         </p>
         <p class="foot">Photos stay in this browser. They never appear in share cards.</p>
       </div>
-      {asking && <ConfirmUnmark onDone={() => setAsking(false)} />}
+      {question}
     </Sheet>
   )
 }
@@ -202,10 +203,20 @@ function Picture({ photo, name, label }: { photo: StoredPhoto; name: string; lab
   )
 }
 
-/** Un-marking deletes the picture. On the iPhone the original stays in Photos;
- *  one taken here may exist nowhere else, so this asks once. */
-export function ConfirmUnmark({ date, onDone }: { date?: DayDate; onDone: () => void }) {
-  return (
+/** The one way to un-mark a photo. It deletes the picture; on the iPhone the
+ *  original stays in Photos, but one taken here may exist nowhere else, so
+ *  when there is one this asks. It looks at the tap, not at what is drawn.
+ *  Returns the action and the question to render while it is open. */
+export function useUnmarkPhoto(date?: DayDate): [unmark: () => Promise<void>, question: ComponentChildren] {
+  const [asking, setAsking] = useState<DayDate | null>(null)
+  const unmark = async () => {
+    const day = date ?? model.today.value?.date
+    if (!day) return
+    const { here } = await loadPhotos(photoRefs(model.exportJson(), day))
+    if (here.length) setAsking(day)
+    else await model.revokeTask('Photo', day)
+  }
+  const question = asking && (
     <Dialog
       title="Un-mark and delete the picture?"
       message="It’s only kept in this browser. Save it to this device first if you want to keep it."
@@ -214,12 +225,13 @@ export function ConfirmUnmark({ date, onDone }: { date?: DayDate; onDone: () => 
           label: 'Delete the picture',
           kind: 'danger',
           run: () => {
-            onDone()
-            void model.revokeTask('Photo', date)
+            setAsking(null)
+            void model.revokeTask('Photo', asking)
           },
         },
-        { label: 'Keep it', run: onDone },
+        { label: 'Keep it', run: () => setAsking(null) },
       ]}
     />
   )
+  return [unmark, question]
 }

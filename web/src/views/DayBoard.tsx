@@ -26,6 +26,7 @@ import {
   WorkoutsTile,
 } from './DayBoardTiles'
 import { oz, ozToGo } from './ounces'
+import { useUnmarkPhoto } from './Photo'
 import { SLOT_MINUTES } from './slots'
 import './DayBoard.css'
 
@@ -53,6 +54,7 @@ export function DayBoard() {
 
 function Board({ challenge, today, summary }: { challenge: Challenge; today: TodayState; summary: ChallengeSummary }) {
   const [closing, setClosing] = useState(false)
+  const [unmarkPhoto, photoQuestion] = useUnmarkPhoto()
   const { day } = today
   const undoDates = model.extraUndoDates.value
   const run = summary.current_run
@@ -125,7 +127,7 @@ function Board({ challenge, today, summary }: { challenge: Challenge; today: Tod
           canRevoke={day.revocable.photo}
           onOpen={open('photo')}
           onMark={() => model.logPhotoDone()}
-          onUndo={() => model.revokeTask('Photo')}
+          onUndo={unmarkPhoto}
         />
       </div>
 
@@ -147,6 +149,7 @@ function Board({ challenge, today, summary }: { challenge: Challenge; today: Tod
           <Icon name="seal" size={20} /> Close out my day
         </button>
       )}
+      {photoQuestion}
       {closing && (
         <Dialog
           title={`Close out Day ${today.day_index}?`}

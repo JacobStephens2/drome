@@ -58,8 +58,10 @@ const jerome = {
 }
 
 const result = await build({
-  entryPoints: [join(here, 'src/main.tsx')],
-  outdir: '/out',
+  // esbuild hashes paths too: relative ones name the files alike everywhere.
+  absWorkingDir: here,
+  entryPoints: ['src/main.tsx'],
+  outdir: 'out',
   write: false,
   bundle: true,
   format: 'esm',
