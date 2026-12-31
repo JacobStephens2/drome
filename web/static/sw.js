@@ -29,13 +29,16 @@ self.addEventListener('install', (event) => {
   )
 })
 
+// A download that stalls for good would hold up every later update.
+const get = (path, options) => fetch(path, { ...options, signal: AbortSignal.timeout?.(120_000) })
+
 async function save(cache, path) {
   // Files in a/ carry a hash in their name, so the last version's copy, or the
   // browser's own, will do. The rest are asked for afresh.
   const named = path.startsWith('/app/a/')
   const tries = named
-    ? [() => caches.match(path), () => fetch(path), () => fetch(path, { cache: 'reload' })]
-    : [() => fetch(path, { cache: 'reload' })]
+    ? [() => caches.match(path), () => get(path), () => get(path, { cache: 'reload' })]
+    : [() => get(path, { cache: 'reload' })]
   for (const attempt of tries) {
     const response = await attempt()
     if (!response?.ok) continue

@@ -284,6 +284,9 @@ test('the next 75 keeps the settings, and can be called off', async () => {
   const page = await open({ hash: '#demo=80' })
   await page.go()
   const next = page.getByRole('button', { name: /another|again|next 75|new 75/i }).first()
+  await next.waitFor({ timeout: 30_000 }) // 80 days of examples are logged first.
+  // Below the fold, where the tab bar would take the tap.
+  await next.evaluate((button) => button.scrollIntoView({ block: 'center' }))
   await next.click()
   await page.see('Set up your next 75')
   assert.match(await page.getByLabel('Your diet rule').inputValue(), /Whole foods/)

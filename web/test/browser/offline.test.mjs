@@ -57,11 +57,9 @@ const api = (req, res) => {
 /** A browser with a page, and a site that can go away and come back. */
 async function begin(t, root = one) {
   let site = await serve({ root, api })
+  t.after(() => site.close().catch(() => {}))
   const browser = await launch(engine, {})
-  t.after(async () => {
-    await browser.close()
-    await site.close().catch(() => {})
-  })
+  t.after(() => browser.close())
   const { url, port } = site
   const see = (text) => browser.waitFor((text) => document.body.innerText.toLowerCase().includes(text.toLowerCase()), { args: [text] })
   return {
@@ -90,7 +88,15 @@ async function begin(t, root = one) {
           return false
         },
         { args: [note] },
-      ),
+      ).catch(async (error) => {
+        const state = await browser.eval(async () => {
+          const r = await navigator.serviceWorker.getRegistration('/app/')
+          const kept = {}
+          for (const key of await caches.keys()) kept[key] = (await (await caches.open(key)).keys()).length
+          return JSON.stringify({ active: r?.active?.state, installing: r?.installing?.state, waiting: r?.waiting?.state, kept })
+        })
+        throw new Error(`version ${note} never took over: ${state}`, { cause: error })
+      }),
     version: () => browser.eval(() => document.querySelector('meta[name=note]')?.content),
   }
 }

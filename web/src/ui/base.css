@@ -83,6 +83,8 @@ button.list-row:active { background: var(--ink-10); }
 .bar .title-inline { flex: 1; text-align: center; font-weight: 700; font-size: 17px; }
 
 /* Tab bar */
+/* What is scrolled or tabbed to never ends up under the tab bar. */
+html:has(.tabs) { scroll-padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
 .tabs { position: fixed; inset: auto 0 0 0; z-index: 10; background: color-mix(in srgb, var(--sand) 92%, transparent); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border-top: 1px solid var(--ink-10); padding-bottom: env(safe-area-inset-bottom); }
 .tabs > div { max-width: 600px; margin: 0 auto; display: flex; }
 .tabs button { flex: 1; min-height: 54px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 11px; font-weight: 700; color: var(--ink-60); }

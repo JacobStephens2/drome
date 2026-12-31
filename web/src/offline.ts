@@ -29,7 +29,15 @@ export function registerOffline(): void {
  *  opening it, unless something is half typed. */
 function keepUpToDate(registration: ServiceWorkerRegistration): void {
   let newer = false
-  let askedAt = Date.now()
+  let askedAt = 0
+  // Browsers look by themselves when a page opens, but only once: one lost
+  // answer would leave an old version for another day.
+  const ask = () => {
+    askedAt = Date.now()
+    registration.update().catch(() => {})
+  }
+  ask()
+  addEventListener('online', ask)
   let leftAt = Infinity
   let running = navigator.serviceWorker.controller
   navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -45,10 +53,7 @@ function keepUpToDate(registration: ServiceWorkerRegistration): void {
     const away = Date.now() - leftAt
     leftAt = Infinity
     if (newer && away > HOUR / 2 && !busy()) return location.reload()
-    if (Date.now() - askedAt > HOUR) {
-      askedAt = Date.now()
-      registration.update().catch(() => {})
-    }
+    if (Date.now() - askedAt > HOUR) ask()
   })
 }
 
