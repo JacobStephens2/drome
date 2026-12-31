@@ -36,6 +36,9 @@ programs at the paths in its first lines. The other folders were run from here.
 
 `results*` files hold the raw lines. Notes for reading them:
 
+- The app's own kill test (`web/test/browser/store.test.mjs`) failed on GitHub three times. The one
+  time it said why, a killed Chromium reopened with no challenge at all. That never happened in
+  the kills above. See the issue about it before trusting a clean run here.
 - Firefox `reload`, seed 41, round 114 was the test's own fault: it stopped listening before
   the page was gone. Fixed; 240 further rounds were clean.
 - WebKit `tabs` stopped in its first round. The driver opens both tabs in one window. Not explained.
