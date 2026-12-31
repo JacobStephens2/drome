@@ -37,6 +37,7 @@ function keepUpToDate(registration: ServiceWorkerRegistration): void {
     registration.update().catch(() => {})
   }
   ask()
+  registration.active?.postMessage('still whole?')
   addEventListener('online', ask)
   let leftAt = Infinity
   let running = navigator.serviceWorker.controller

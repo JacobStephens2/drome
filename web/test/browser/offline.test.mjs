@@ -240,6 +240,27 @@ test('an update that stops half way, or is not the real thing, changes nothing',
   await b.see('Day 1 of 75')
 })
 
+test('files the browser has lost come back at the next opening', async (t) => {
+  const b = await begin(t)
+  await b.open()
+  await start(b)
+  await b.ready('one')
+  const lose = () =>
+    b.browser.eval(async () => {
+      const [key] = await caches.keys()
+      const cache = await caches.open(key)
+      const files = (await cache.keys()).filter(({ url }) => !url.endsWith('/whole') && !/main/.test(url))
+      for (const file of files) await cache.delete(file)
+      return files.length
+    })
+  assert.ok((await lose()) > 5)
+  await b.open()
+  await b.browser.waitFor(async () => (await (await caches.open((await caches.keys())[0])).keys()).length > 12)
+  await b.stop()
+  await b.open()
+  await b.see('Day 1 of 75')
+})
+
 test('a page kept from before a deploy finds its way to the new one', async (t) => {
   const b = await begin(t)
   const old = readFileSync(join(one, 'j/index.html'))

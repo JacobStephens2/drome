@@ -5,16 +5,16 @@
 // the file that was built (each is checked against its SHA-256). Until then the
 // version before it keeps working, so a lost connection, a sign-in page at an
 // airport or a deploy half way through can delay an update but not break one.
-const VERSION = '4b49c92806'
+const VERSION = '365617e54a'
 const FILES = {
- "/app/": "5a9d9087731dbd59423c2ba492c8b3bece4ce2ef45de044925357a11ce60ee2b",
+ "/app/": "ba63c514f63869d5967c5ee4897cb466dfe88872125c865a7084ebf2ca09ae7f",
  "/app/a/core-578effe9ad.bin": "578effe9ad762ad1ac24fc0fd52d09a4a9982520846592254211f80e09f6e1cf",
  "/app/a/core-5c2d503903.wasm": "5c2d50390323ad6ff9005018d90df431f8b2804170b7d9537a1fbd5c32498fe1",
  "/app/a/jerome-eye-e0cf3669cd.svg": "e0cf3669cdd5520e1525be887a01085d8307e78ccd3cf91da30b27dcafd372b0",
  "/app/a/jerome-fill-3df49271c2.png": "3df49271c279b25688d6d1de52439d0bf2a302071c9ef8c664143f6773d00d15",
  "/app/a/jerome-trace-37cf882c2e.svg": "37cf882c2ea38c6d1e838aae612d512325e25022f23f9e0d955e90de05dc48f1",
  "/app/a/lent-2027-63RJLQIZ.js": "bed33ec4435d2e2200c6af3fc72a4b34deedc5a6bb9517da34e204465136d415",
- "/app/a/main-ZOJSVFZJ.js": "2e89ca1096850a91dd9c071eb98972a02d712a5cbd2b047f3dcb51d06f0fd322",
+ "/app/a/main-NFOSUFS5.js": "9d69fbadce0c779facacb66cdc8e3cbeda03b5eec9938abbfabca5a56c185084",
  "/app/a/main-eebe490b62.css": "eebe490b6241d93f9c226d55634d71f1bde648dae943405cf6096fd78642cfb8",
  "/app/icon-180.png": "956c61740e4148354ef2d22a38e9632e1432c9064401051ece1176a18cc2f8a4",
  "/app/icon-192.png": "15c83f38a22aa7d89beed8ecd03b8c38326412020514b639985193d886e0e47e",
@@ -30,42 +30,67 @@ delete FILES[typeof DecompressionStream === 'undefined' ? CORE.gz : CORE.plain]
 
 const PAGE = '/app/'
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    (async () => {
-      const cache = await caches.open(CACHE)
-      // What an interrupted try already saved stays saved.
-      const have = new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
-      const saves = Object.keys(FILES).filter((path) => !have.has(path)).map((path) => save(cache, path))
-      // Even when one is lost, let the others arrive: the next try has less to do.
-      const lost = (await Promise.allSettled(saves)).find(({ status }) => status === 'rejected')
-      if (lost) throw lost.reason
-      await cache.put(WHOLE, new Response(VERSION))
-      await self.skipWaiting()
-    })(),
-  )
+self.addEventListener('install', (event) => event.waitUntil(fill().then(() => self.skipWaiting())))
+
+// Every opening asks for this. It costs one look when nothing is missing.
+self.addEventListener('message', (event) => {
+  if (event.data === 'still whole?') event.waitUntil(fill().catch(() => {}))
 })
 
-// A download that stalls for good would hold up every later update.
-const get = (path, options) => fetch(path, { ...options, signal: AbortSignal.timeout?.(120_000) })
+let filling
+/** Brings whatever this version still lacks, and marks it whole. */
+const fill = () => (filling ??= fillNow().finally(() => (filling = undefined)))
 
-async function save(cache, path) {
-  // Files in a/ carry a hash in their name, so the last version's copy, or the
-  // browser's own, will do. The rest are asked for afresh.
-  const named = path.startsWith('/app/a/')
-  const tries = named
-    ? [() => caches.match(path), () => get(path), () => get(path, { cache: 'reload' })]
-    : [() => get(path, { cache: 'reload' })]
-  for (const attempt of tries) {
-    const response = await attempt().catch(() => undefined)
-    if (!response?.ok) continue
-    // A download that was cut off can be kept, broken, in the browser's cache.
-    const bytes = await response.arrayBuffer().catch(() => undefined)
-    if (!bytes || (await sha256(bytes)) !== FILES[path]) continue
-    const type = response.headers.get('content-type')
-    return cache.put(path, new Response(bytes, { headers: type ? { 'content-type': type } : {} }))
+async function fillNow() {
+  const cache = await caches.open(CACHE)
+  const kept = async () => new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
+  // WebKit has said yes to files saved side by side and then not had them. So:
+  // one at a time, and only what can be read back counts.
+  let turn = Promise.resolve()
+  const save = (path, file) => (turn = turn.then(() => cache.put(path, file)))
+  for (let round = 1; ; round++) {
+    const have = await kept()
+    let missing = Object.keys(FILES).filter((path) => !have.has(path))
+    if (!missing.length) {
+      if (!have.has(WHOLE)) await cache.put(WHOLE, new Response(VERSION))
+      return
+    }
+    if (round > 3) throw new Error(`the browser did not keep ${missing}`)
+    // Files in a/ carry a hash in their name: the last version's copy will do.
+    for (const path of missing.filter(named)) {
+      const file = await proven(path, () => caches.match(path))
+      if (file) await save(path, file)
+      if (file) missing = missing.filter((other) => other !== path)
+    }
+    // Even when one is lost, the others are saved: the next try has less to do.
+    const lost = (await Promise.allSettled(missing.map(async (path) => save(path, await download(path))))).find(
+      ({ status }) => status === 'rejected',
+    )
+    if (lost) throw lost.reason
   }
-  throw new Error(`${path} did not arrive whole`)
+}
+
+const named = (path) => path.startsWith('/app/a/')
+
+async function download(path) {
+  // A download that stalls for good would hold up every later update.
+  const get = (cache) => () => fetch(path, { cache, signal: AbortSignal.timeout?.(120_000) })
+  // The browser's own copy will do for a hashed name, unless it is a broken one.
+  const file = (named(path) && (await proven(path, get('default')))) || (await proven(path, get('reload')))
+  if (!file) throw new Error(`${path} did not arrive whole`)
+  return file
+}
+
+/** What `source` gives, if it is exactly the file that was built. */
+async function proven(path, source) {
+  try {
+    const response = await source()
+    if (!response?.ok) return
+    const bytes = await response.arrayBuffer()
+    if ((await sha256(bytes)) !== FILES[path]) return
+    const type = response.headers.get('content-type')
+    return new Response(bytes, { headers: type ? { 'content-type': type } : {} })
+  } catch {}
 }
 
 async function sha256(bytes) {

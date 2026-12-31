@@ -137,6 +137,8 @@ jobs:
         run: cargo build -p drome-server
       - name: Browser tests
         run: npm run test:browser
+        env:
+          KILLS: "40" # Times each of three browsers is killed while logging.
       - name: Offline and updates in Firefox
         run: BROWSER=firefox npm run test:browser offline
       - name: Offline and updates in WebKit

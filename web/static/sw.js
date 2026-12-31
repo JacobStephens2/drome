@@ -16,42 +16,67 @@ delete FILES[typeof DecompressionStream === 'undefined' ? CORE.gz : CORE.plain]
 
 const PAGE = '/app/'
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    (async () => {
-      const cache = await caches.open(CACHE)
-      // What an interrupted try already saved stays saved.
-      const have = new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
-      const saves = Object.keys(FILES).filter((path) => !have.has(path)).map((path) => save(cache, path))
-      // Even when one is lost, let the others arrive: the next try has less to do.
-      const lost = (await Promise.allSettled(saves)).find(({ status }) => status === 'rejected')
-      if (lost) throw lost.reason
-      await cache.put(WHOLE, new Response(VERSION))
-      await self.skipWaiting()
-    })(),
-  )
+self.addEventListener('install', (event) => event.waitUntil(fill().then(() => self.skipWaiting())))
+
+// Every opening asks for this. It costs one look when nothing is missing.
+self.addEventListener('message', (event) => {
+  if (event.data === 'still whole?') event.waitUntil(fill().catch(() => {}))
 })
 
-// A download that stalls for good would hold up every later update.
-const get = (path, options) => fetch(path, { ...options, signal: AbortSignal.timeout?.(120_000) })
+let filling
+/** Brings whatever this version still lacks, and marks it whole. */
+const fill = () => (filling ??= fillNow().finally(() => (filling = undefined)))
 
-async function save(cache, path) {
-  // Files in a/ carry a hash in their name, so the last version's copy, or the
-  // browser's own, will do. The rest are asked for afresh.
-  const named = path.startsWith('/app/a/')
-  const tries = named
-    ? [() => caches.match(path), () => get(path), () => get(path, { cache: 'reload' })]
-    : [() => get(path, { cache: 'reload' })]
-  for (const attempt of tries) {
-    const response = await attempt().catch(() => undefined)
-    if (!response?.ok) continue
-    // A download that was cut off can be kept, broken, in the browser's cache.
-    const bytes = await response.arrayBuffer().catch(() => undefined)
-    if (!bytes || (await sha256(bytes)) !== FILES[path]) continue
-    const type = response.headers.get('content-type')
-    return cache.put(path, new Response(bytes, { headers: type ? { 'content-type': type } : {} }))
+async function fillNow() {
+  const cache = await caches.open(CACHE)
+  const kept = async () => new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
+  // WebKit has said yes to files saved side by side and then not had them. So:
+  // one at a time, and only what can be read back counts.
+  let turn = Promise.resolve()
+  const save = (path, file) => (turn = turn.then(() => cache.put(path, file)))
+  for (let round = 1; ; round++) {
+    const have = await kept()
+    let missing = Object.keys(FILES).filter((path) => !have.has(path))
+    if (!missing.length) {
+      if (!have.has(WHOLE)) await cache.put(WHOLE, new Response(VERSION))
+      return
+    }
+    if (round > 3) throw new Error(`the browser did not keep ${missing}`)
+    // Files in a/ carry a hash in their name: the last version's copy will do.
+    for (const path of missing.filter(named)) {
+      const file = await proven(path, () => caches.match(path))
+      if (file) await save(path, file)
+      if (file) missing = missing.filter((other) => other !== path)
+    }
+    // Even when one is lost, the others are saved: the next try has less to do.
+    const lost = (await Promise.allSettled(missing.map(async (path) => save(path, await download(path))))).find(
+      ({ status }) => status === 'rejected',
+    )
+    if (lost) throw lost.reason
   }
-  throw new Error(`${path} did not arrive whole`)
+}
+
+const named = (path) => path.startsWith('/app/a/')
+
+async function download(path) {
+  // A download that stalls for good would hold up every later update.
+  const get = (cache) => () => fetch(path, { cache, signal: AbortSignal.timeout?.(120_000) })
+  // The browser's own copy will do for a hashed name, unless it is a broken one.
+  const file = (named(path) && (await proven(path, get('default')))) || (await proven(path, get('reload')))
+  if (!file) throw new Error(`${path} did not arrive whole`)
+  return file
+}
+
+/** What `source` gives, if it is exactly the file that was built. */
+async function proven(path, source) {
+  try {
+    const response = await source()
+    if (!response?.ok) return
+    const bytes = await response.arrayBuffer()
+    if ((await sha256(bytes)) !== FILES[path]) return
+    const type = response.headers.get('content-type')
+    return new Response(bytes, { headers: type ? { 'content-type': type } : {} })
+  } catch {}
 }
 
 async function sha256(bytes) {
