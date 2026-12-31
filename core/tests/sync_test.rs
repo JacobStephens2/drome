@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use drome_core::{
     BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, SyncOutcome,
-    SyncResponseChanges, JOB_EXTRA_ID,
+    SyncResponseChanges, WireEvent, JOB_EXTRA_ID,
 };
 use tempfile::TempDir;
 
@@ -972,4 +972,39 @@ fn a_new_challenge_outlives_an_answer_already_on_its_way() {
     apply_config(&store, on_its_way.config_json);
     let active = store.active_challenge().expect("read").expect("active");
     assert_eq!(active.id, next.id);
+}
+
+/// Every read parses these, so one bad event would lock a person out of all
+/// their days. The whole answer is refused and the store stays readable.
+#[test]
+fn a_malformed_synced_event_is_refused_and_the_store_stays_readable() {
+    let (_dir, store) = store_a();
+    let challenge_id = store.active_challenge().unwrap().unwrap().id;
+    let now = at("2026-07-04", 12, 0);
+    for (kind, payload) in [
+        ("day_closed", "{}"),
+        ("day_closed", r#"{"date":"nope"}"#),
+        ("day_closed", "null"),
+        ("day_backfilled", r#"{"date":"2026-07-01"}"#),
+        ("extra_done", "{}"),
+        ("revoked", r#"{"event_uuid":7}"#),
+        ("workout", r#"{"duration_min":45}"#),
+    ] {
+        let prepared = store.prepare_sync(CTX.into(), 500).expect("prepare");
+        let mut response = config_response(prepared.config_json);
+        response.events = vec![WireEvent {
+            uuid: "bad-1".into(),
+            challenge_id: challenge_id.clone(),
+            logged_at_epoch: now.epoch_secs,
+            tz_offset_secs: TZ,
+            effective_date: None,
+            kind: kind.into(),
+            payload_json: payload.into(),
+            schema_version: 1,
+        }];
+        let refused = store.apply_sync_response(prepared.local_context, response);
+        assert!(refused.is_err(), "{kind} {payload}");
+        store.day_board_snapshot(now, true).expect("board");
+        store.export_json(now).expect("export");
+    }
 }

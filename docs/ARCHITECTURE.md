@@ -62,7 +62,7 @@ drome/
      time.)
   3. If that date's day was already **closed** (a `DayClosed` event for date D with
      `logged_at` earlier than this event's `logged_at`) → attribute to the next date
-     (D+1). ("I closed my day, went to bed, then logged water at 11:30 PM" = tomorrow.)
+     (D+1), and on past any later date that is closed too. ("I closed my day, went to bed, then logged water at 11:30 PM" = tomorrow.)
      Explicit `effective_date` (rule 1) bypasses this — that's how you edit yesterday.
 - `day_index(date)` = days since `start_date` + 1. Day 1 = start_date. Dates outside
   [1, length_days] still attribute; projections mark them `out_of_range`.
@@ -110,7 +110,8 @@ exactly one optional extra preset: id `job_application`, "Apply to a job", weekl
 ## Flexible-mode day completion (mirrors my sister's sheet)
 
 A day's **core tasks** (all six must be done for `core_complete`):
-1. **Water**: folded sum of ml (adds + corrections, floored) ≥ goal-as-of-that-day.
+1. **Water**: folded sum of ml (adds + corrections, floored) ≥ goal-as-of-that-day, less 15 ml
+   (`FILL_TOLERANCE_ML`: half a fluid ounce, so rounded pours still reach the goal).
 2. **Workout (outdoor)**: ≥1 workout with `outdoor = true` (any duration in flexible).
 3. **Workout (second)**: total workouts ≥ 2.
 4. **Reading**: pages sum ≥ 10.
@@ -126,7 +127,8 @@ my sister's sheet), **never** gate `core_complete`, and get their own smaller we
 
 Missing a day never resets anything in flexible mode. Summary reports
 `days_complete_count`, `current_run` (consecutive complete days ending at today-if-
-complete else yesterday), `today_day_index` (clamped to [1, length_days] for display;
+complete else yesterday; once the challenge is over, ending at its last day),
+`today_day_index` (clamped to [1, length_days] for display;
 `today_out_of_range` carries the truth), and `today_raw_day_index` (UNCLAMPED —
 out-of-range days still attribute events, so destructive-flow copy like the reset
 sheet's "N days will be deleted" must use this figure, never the clamped one).
