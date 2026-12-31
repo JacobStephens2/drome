@@ -16,7 +16,7 @@ delete FILES[typeof DecompressionStream === 'undefined' ? CORE.gz : CORE.plain]
 
 const PAGE = '/app/'
 
-self.addEventListener('install', (event) => event.waitUntil(fill().then(() => self.skipWaiting())))
+self.addEventListener('install', (event) => event.waitUntil(fill(true).then(() => self.skipWaiting())))
 
 // Every opening asks for this. It costs one look when nothing is missing.
 self.addEventListener('message', (event) => {
@@ -24,11 +24,12 @@ self.addEventListener('message', (event) => {
 })
 
 let filling
-/** Brings whatever this version still lacks, and marks it whole. */
-const fill = () => (filling ??= fillNow().finally(() => (filling = undefined)))
+/** Brings whatever this version still lacks, and marks it whole. `installing`:
+ *  nobody relies on it yet, so its cache may be thrown away. */
+const fill = (installing = false) => (filling ??= fillNow(installing).finally(() => (filling = undefined)))
 
-async function fillNow() {
-  const cache = await caches.open(CACHE)
+async function fillNow(installing) {
+  let cache = await caches.open(CACHE)
   const kept = async () => new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
   // WebKit has said yes to files saved side by side and then not had them. So:
   // one at a time, and only what can be read back counts.
@@ -42,6 +43,12 @@ async function fillNow() {
       return
     }
     if (round > 3) throw new Error(`the browser did not keep ${missing}`)
+    // A cache left by an interrupted try can refuse the same files for good.
+    if (installing && round > 1) {
+      await caches.delete(CACHE)
+      cache = await caches.open(CACHE)
+      missing = Object.keys(FILES)
+    }
     // Files in a/ carry a hash in their name: the last version's copy will do.
     for (const path of missing.filter(named)) {
       const file = await proven(path, () => caches.match(path))
