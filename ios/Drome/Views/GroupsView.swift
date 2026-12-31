@@ -415,7 +415,7 @@ struct ShareInviteSection: View {
     }
 
     private var shareText: String {
-        "Join my Drome group \"\(group.name)\" with code \(group.inviteCode)."
+        "Join my 75-day challenge on Drome: https://drome.day/j/#\(group.inviteCode) (or use code \(group.inviteCode) in the app)"
     }
 }
 

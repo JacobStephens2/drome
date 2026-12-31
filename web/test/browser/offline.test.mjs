@@ -50,7 +50,7 @@ after(() => rmSync(dir, { recursive: true, force: true }))
 
 const invite = { group_name: 'Tuesday crew', organizer_name: 'Maya', member_count: 4, season: null, start_date: null, full: false }
 const api = (req, res) => {
-  const known = req.url.startsWith('/v1/invites/')
+  const known = req.url === '/v1/invites'
   res.writeHead(known ? 200 : 503, { 'content-type': 'application/json' }).end(JSON.stringify(known ? invite : {}))
 }
 
@@ -80,7 +80,8 @@ async function begin(t, root = one) {
     ready: (note) =>
       browser.waitFor(
         async (note) => {
-          if (!(await navigator.serviceWorker.getRegistration('/app/'))?.active) return false
+          const worker = await navigator.serviceWorker.getRegistration('/app/')
+          if (worker?.active?.state !== 'activated' || worker.installing || worker.waiting) return false
           for (const key of await caches.keys()) {
             const cache = await caches.open(key)
             const page = await cache.match('/app/')
@@ -160,7 +161,7 @@ test('a new version waits for the next opening and never breaks an open tab', as
   await b.ready('two')
   // The tab that was open keeps saving, and gets files the server has deleted.
   await logDiet(b)
-  assert.equal(await b.browser.eval((path) => fetch(path).then((r) => r.status), `/app/a/${chunk}`), 200)
+  assert.equal(await b.browser.eval((path) => fetch(path, { cache: 'reload' }).then((r) => r.status), `/app/a/${chunk}`), 200)
   assert.equal(await b.version(), 'one')
   await b.open()
   assert.equal(await b.version(), 'two')

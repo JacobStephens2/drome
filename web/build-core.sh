@@ -51,6 +51,13 @@ mkdir -p "$out"
 npx --no-install wasm-opt -Oz --strip-debug --mvp-features --enable-bulk-memory --enable-mutable-globals \
 	--enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-multivalue \
 	-o "$out/core_bg.wasm" "$out/core_bg.wasm"
+# What browsers download. Kept as a file because compressors differ between
+# machines, and the site's build has to come out the same everywhere. zopfli
+# (apt or brew install zopfli) makes it 4% smaller and is as easy to unpack.
+if command -v zopfli >/dev/null; then
+	zopfli -c "$out/core_bg.wasm" >"$out/core_bg.wasm.gz"
+else
+	gzip -9 -n -c "$out/core_bg.wasm" >"$out/core_bg.wasm.gz"
+fi
 fingerprint >"$out/source.sha256"
 ls -l "$out"
-echo "compressed: $(gzip -9 -c "$out/core_bg.wasm" | wc -c) bytes"

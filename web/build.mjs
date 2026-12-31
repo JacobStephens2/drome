@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gzipSync } from 'node:zlib'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import { shorten } from './outline.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -39,7 +39,9 @@ const asset = (name, bytes) => {
 
 // The core, twice: gzipped (what browsers load) and plain (for old ones).
 const wasm = read('src/core/generated/core_bg.wasm')
-const coreGz = asset('core.bin', gzipSync(wasm, { level: 9 }))
+const packed = read('src/core/generated/core_bg.wasm.gz')
+if (!gunzipSync(packed).equals(wasm)) throw new Error('core_bg.wasm.gz is not core_bg.wasm: run ./build-core.sh')
+const coreGz = asset('core.bin', packed)
 const coreWasm = asset('core.wasm', wasm)
 
 // Jerome, as drawn (assets/melissa-jerome/README.md).
@@ -106,8 +108,9 @@ for (const file of result.outputFiles) {
 
 // Pages
 const base = single ? './' : '/app/'
-// The one inline script. A page the browser kept from before a deploy can ask
-// for files that are gone: load the page itself again, once.
+// The one inline script, allowed by its hash. A page the browser kept from
+// before a deploy can ask for files that are gone: load the page itself again,
+// once.
 const again = `addEventListener("error",e=>{try{const t=e.target;if((t.tagName==="SCRIPT"||t.rel==="stylesheet")&&!(Date.now()-sessionStorage.dromeAgain<6e4)){sessionStorage.dromeAgain=Date.now();location.reload()}}catch{}},true)`
 const csp = [
   "default-src 'none'",
@@ -125,11 +128,12 @@ const page = ({ title, description, robots } = {}) => {
     single ? '' : `<meta http-equiv="Content-Security-Policy" content="${csp}">\n<script>${again}</script>`,
     note && `<meta name="note" content="${note}">`,
     robots ? '<meta name="robots" content="noindex">' : '',
-    // In the order they are needed. The core waits for nothing and delays nothing.
+    // In the order they are needed. The core is most of the download and would
+    // share the line with the first screen, so it is not here: the script asks
+    // for it once that screen is drawn (measured: usable 0.35 s sooner).
     `<link rel="stylesheet" href="${base}a/${entryCss}">`,
     `<link rel="modulepreload" href="${base}a/${entryJs}">`,
     ...[jerome.trace, jerome.mask].map((file) => `<link rel="preload" href="${base}a/${file}" as="image" crossorigin>`),
-    process.env.P==='none'?'':`<link rel="preload" href="${base}a/${coreGz}" as="fetch" crossorigin ${process.env.P??'fetchpriority="low"'}>`,
     single ? '' : `<link rel="manifest" href="${base}manifest.webmanifest">`,
     single ? '' : `<link rel="icon" href="${base}icon-192.png"><link rel="apple-touch-icon" href="${base}icon-180.png">`,
     title
