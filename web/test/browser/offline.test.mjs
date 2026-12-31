@@ -209,9 +209,21 @@ test('an update that stops half way, or is not the real thing, changes nothing',
     await b.see('Day 1 of 75')
     await b.back(two)
   }
-  // With a good connection it arrives after all.
+  // With a good connection it arrives after all, even where the browser has
+  // kept the broken copy and hands that out unless asked for a fresh one.
+  let broken = 0
+  b.site().intercept = (req, res) => {
+    if (!req.url.endsWith(fresh) || /no-cache/.test(req.headers['cache-control'])) return false
+    broken++
+    res.writeHead(200, { 'content-type': 'text/javascript', 'content-length': 200_000 })
+    res.write('/* two */ ')
+    setTimeout(() => res.destroy(), 50)
+    return true
+  }
   await b.open()
   await b.ready('two')
+  assert.ok(broken > 0)
+  b.site().intercept = undefined
   await b.open()
   assert.equal(await b.version(), 'two')
   await b.see('Day 1 of 75')

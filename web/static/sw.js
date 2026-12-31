@@ -22,7 +22,10 @@ self.addEventListener('install', (event) => {
       const cache = await caches.open(CACHE)
       // What an interrupted try already saved stays saved.
       const have = new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
-      await Promise.all(Object.keys(FILES).filter((path) => !have.has(path)).map((path) => save(cache, path)))
+      const saves = Object.keys(FILES).filter((path) => !have.has(path)).map((path) => save(cache, path))
+      // Even when one is lost, let the others arrive: the next try has less to do.
+      const lost = (await Promise.allSettled(saves)).find(({ status }) => status === 'rejected')
+      if (lost) throw lost.reason
       await cache.put(WHOLE, new Response(VERSION))
       await self.skipWaiting()
     })(),
@@ -40,10 +43,11 @@ async function save(cache, path) {
     ? [() => caches.match(path), () => get(path), () => get(path, { cache: 'reload' })]
     : [() => get(path, { cache: 'reload' })]
   for (const attempt of tries) {
-    const response = await attempt()
+    const response = await attempt().catch(() => undefined)
     if (!response?.ok) continue
-    const bytes = await response.arrayBuffer()
-    if ((await sha256(bytes)) !== FILES[path]) continue
+    // A download that was cut off can be kept, broken, in the browser's cache.
+    const bytes = await response.arrayBuffer().catch(() => undefined)
+    if (!bytes || (await sha256(bytes)) !== FILES[path]) continue
     const type = response.headers.get('content-type')
     return cache.put(path, new Response(bytes, { headers: type ? { 'content-type': type } : {} }))
   }

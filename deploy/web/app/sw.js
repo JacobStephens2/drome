@@ -5,7 +5,7 @@
 // the file that was built (each is checked against its SHA-256). Until then the
 // version before it keeps working, so a lost connection, a sign-in page at an
 // airport or a deploy half way through can delay an update but not break one.
-const VERSION = '24f2982b35'
+const VERSION = '4b49c92806'
 const FILES = {
  "/app/": "5a9d9087731dbd59423c2ba492c8b3bece4ce2ef45de044925357a11ce60ee2b",
  "/app/a/core-578effe9ad.bin": "578effe9ad762ad1ac24fc0fd52d09a4a9982520846592254211f80e09f6e1cf",
@@ -36,7 +36,10 @@ self.addEventListener('install', (event) => {
       const cache = await caches.open(CACHE)
       // What an interrupted try already saved stays saved.
       const have = new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
-      await Promise.all(Object.keys(FILES).filter((path) => !have.has(path)).map((path) => save(cache, path)))
+      const saves = Object.keys(FILES).filter((path) => !have.has(path)).map((path) => save(cache, path))
+      // Even when one is lost, let the others arrive: the next try has less to do.
+      const lost = (await Promise.allSettled(saves)).find(({ status }) => status === 'rejected')
+      if (lost) throw lost.reason
       await cache.put(WHOLE, new Response(VERSION))
       await self.skipWaiting()
     })(),
@@ -54,10 +57,11 @@ async function save(cache, path) {
     ? [() => caches.match(path), () => get(path), () => get(path, { cache: 'reload' })]
     : [() => get(path, { cache: 'reload' })]
   for (const attempt of tries) {
-    const response = await attempt()
+    const response = await attempt().catch(() => undefined)
     if (!response?.ok) continue
-    const bytes = await response.arrayBuffer()
-    if ((await sha256(bytes)) !== FILES[path]) continue
+    // A download that was cut off can be kept, broken, in the browser's cache.
+    const bytes = await response.arrayBuffer().catch(() => undefined)
+    if (!bytes || (await sha256(bytes)) !== FILES[path]) continue
     const type = response.headers.get('content-type')
     return cache.put(path, new Response(bytes, { headers: type ? { 'content-type': type } : {} }))
   }
