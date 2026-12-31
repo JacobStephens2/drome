@@ -96,4 +96,5 @@ effect(() => {
       // Joining one while this was being read wins.
       if (saved === before && season) activeSeason.value = saved = season
     })
+    .catch(() => undefined)
 })

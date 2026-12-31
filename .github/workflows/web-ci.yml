@@ -39,6 +39,7 @@ jobs:
   # core as from drome-core built for this machine.
   core:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: web
@@ -94,6 +95,7 @@ jobs:
 
   app:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: web

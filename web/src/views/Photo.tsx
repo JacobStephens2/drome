@@ -139,7 +139,7 @@ export function useDayPhotos(date: DayDate, revocable: boolean): DayPhotos {
       return []
     }
   }, [date, revocable, revision])
-  const [photos, setPhotos] = useState<DayPhotos>({ here: [], elsewhere: false })
+  const [photos, setPhotos] = useState<DayPhotos>({ here: [], elsewhere: false, unread: false })
   useEffect(() => {
     let current = true
     void loadPhotos(refs).then((loaded) => current && setPhotos(loaded))
@@ -158,6 +158,12 @@ export function DayPictures({ date, photos, label }: { date: DayDate; photos: Da
     )
   return (
     <>
+      {photos.unread && (
+        <p class="photo-elsewhere">
+          <Icon name="photo" />
+          <span>This browser couldn’t open the picture just now. Close this and try again in a moment.</span>
+        </p>
+      )}
       {photos.here.map(({ ref, photo }, index) => (
         <Picture
           key={ref}
@@ -205,15 +211,16 @@ function Picture({ photo, name, label }: { photo: StoredPhoto; name: string; lab
 
 /** The one way to un-mark a photo. It deletes the picture; on the iPhone the
  *  original stays in Photos, but one taken here may exist nowhere else, so
- *  when there is one this asks. It looks at the tap, not at what is drawn.
+ *  when there is or may be one this asks. It looks when tapped, not at what is
+ *  drawn.
  *  Returns the action and the question to render while it is open. */
 export function useUnmarkPhoto(date?: DayDate): [unmark: () => Promise<void>, question: ComponentChildren] {
   const [asking, setAsking] = useState<DayDate | null>(null)
   const unmark = async () => {
     const day = date ?? model.today.value?.date
     if (!day) return
-    const { here } = await loadPhotos(photoRefs(model.exportJson(), day))
-    if (here.length) setAsking(day)
+    const { here, unread } = await loadPhotos(photoRefs(model.exportJson(), day))
+    if (here.length || unread) setAsking(day)
     else await model.revokeTask('Photo', day)
   }
   const question = asking && (

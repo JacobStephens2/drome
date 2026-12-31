@@ -224,6 +224,26 @@ test('photo: no tap deletes a picture without asking, on the board or in the day
   assert.deepEqual(await stored(page), [])
 }))
 
+test('photo: when storage does not answer, un-marking asks rather than deletes', on({}, async (page) => {
+  await sheet(page, 'photo')
+  await attach(page, 'Attach today’s photo', 'a.jpg', 'image/jpeg', await phoneJpeg(page, 60, 40))
+  await page.getByText('Photo done today').waitFor()
+  await page.evaluate(() => {
+    test.close()
+    const store = test.model.openStore()
+    store.photo = () => Promise.reject(new Error('no answer'))
+    window.answer = () => delete store.photo
+  })
+  await page.locator('dialog').waitFor({ state: 'detached' })
+  await button(page, 'Un-mark photo for today').click()
+  await button(page, 'Keep it').click()
+  await sheet(page, 'photo')
+  await page.getByText('couldn’t open the picture just now').waitFor()
+  assert.equal(await page.getByText('on another device').count(), 0)
+  await page.evaluate(() => window.answer())
+  assert.equal((await stored(page)).length, 1)
+}))
+
 test('photo: a new picture on a finished day is not a second finish', on({}, async (page) => {
   await page.evaluate(async () => {
     const m = test.model

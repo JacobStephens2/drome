@@ -47,7 +47,7 @@ export function WaterSheet({ onClose }: { onClose: () => void }) {
   const today = model.today.value
 
   useEffect(() => {
-    void model.openStore().setting<boolean>('hasDragPoured').then((value) => (hasPoured.value = !!value))
+    void model.openStore().setting<boolean>('hasDragPoured').then((value) => (hasPoured.value = !!value), () => undefined)
   }, [])
 
   if (!water || !today) return null

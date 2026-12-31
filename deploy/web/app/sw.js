@@ -5,16 +5,16 @@
 // the file that was built (each is checked against its SHA-256). Until then the
 // version before it keeps working, so a lost connection, a sign-in page at an
 // airport or a deploy half way through can delay an update but not break one.
-const VERSION = '32dae243ac'
+const VERSION = 'd43316b1be'
 const FILES = {
- "/app/": "17cdd7bd3c59aa46d0c9eb4ec38af5a8cbc5ab1072d2474def5f38492bceb846",
+ "/app/": "d2bd66c7e7a7ab534d590e72216a1eaa1aa799119b2e423daba4cf3d01c7c80e",
  "/app/a/core-578effe9ad.bin": "578effe9ad762ad1ac24fc0fd52d09a4a9982520846592254211f80e09f6e1cf",
  "/app/a/core-5c2d503903.wasm": "5c2d50390323ad6ff9005018d90df431f8b2804170b7d9537a1fbd5c32498fe1",
  "/app/a/jerome-eye-e0cf3669cd.svg": "e0cf3669cdd5520e1525be887a01085d8307e78ccd3cf91da30b27dcafd372b0",
  "/app/a/jerome-fill-3df49271c2.png": "3df49271c279b25688d6d1de52439d0bf2a302071c9ef8c664143f6773d00d15",
  "/app/a/jerome-trace-37cf882c2e.svg": "37cf882c2ea38c6d1e838aae612d512325e25022f23f9e0d955e90de05dc48f1",
  "/app/a/lent-2027-63RJLQIZ.js": "bed33ec4435d2e2200c6af3fc72a4b34deedc5a6bb9517da34e204465136d415",
- "/app/a/main-IPIXOBBV.js": "849fd563a0a1654263feb63fdb047c83e286a5038750f2c651ff7c8693e80a06",
+ "/app/a/main-YGWVUHTN.js": "bb917eae1293bc645284d6b3983598fdd786ab106b6cdf21e13303700aefd121",
  "/app/a/main-f87b592d21.css": "f87b592d216fe11a77efcb6fb28fae406f5ab960a5ef39bdb65bab5594a1523d",
  "/app/icon-180.png": "956c61740e4148354ef2d22a38e9632e1432c9064401051ece1176a18cc2f8a4",
  "/app/icon-192.png": "15c83f38a22aa7d89beed8ecd03b8c38326412020514b639985193d886e0e47e",

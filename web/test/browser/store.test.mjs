@@ -2,7 +2,7 @@
 //   a log that was reported saved is still there after a SIGKILL,
 //   a half-made change is never there, and two tabs never lose each other's.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -62,7 +62,8 @@ const total = (page) => page.evaluate(() => store.read.day_state({ now: at(0, 0)
 
 /** Kills every process of this browser at once, the way a phone does. */
 function kill(dir) {
-  const pids = execFileSync('pgrep', ['-f', dir], { encoding: 'utf8' }).trim().split('\n').map(Number)
+  const { stdout } = spawnSync('pgrep', ['-f', dir], { encoding: 'utf8' })
+  const pids = stdout.trim().split('\n').filter(Boolean).map(Number)
   for (const pid of pids) try { process.kill(pid, 'SIGKILL') } catch {}
 }
 
@@ -101,6 +102,7 @@ test('killed at any moment, every reported log survives', async () => {
   await Promise.all(
     [0, 1, 2].map(async () => {
       const dir = profile()
+      after(() => kill(dir)) // Or a failure here would never let the run end.
       let context = await launch(dir)
       let page = await open(context)
       await start(page)
@@ -153,6 +155,42 @@ test('storage that fails once at the start, or for good, never hides the days', 
     return { once, forGood, newcomer }
   })
   assert.deepEqual(outcomes, { once: [true, 700], forGood: 'refused', newcomer: false })
+  await context.close()
+})
+
+test('a dropped connection never makes something saved look missing', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  // Hands the test every connection, and can keep the storage from opening.
+  await page.evaluate(async () => {
+    window.dbs = []
+    const open = IDBFactory.prototype.open
+    IDBFactory.prototype.open = function (...args) {
+      if (window.shut) throw new DOMException('shut', 'UnknownError')
+      const request = open.apply(this, args)
+      request.addEventListener('success', () => window.dbs.push(request.result))
+      return request
+    }
+    window.cut = () => window.dbs.forEach((db) => db.close())
+    await window.open_()
+  })
+  await start(page)
+  const seen = await page.evaluate(async () => {
+    await store.write(() => undefined, { kv: { guestKey: 'k' }, photos: { put: [{ ref: 'a.jpg', bytes: new ArrayBuffer(3), type: 'image/jpeg' }] } })
+    const tried = (job) => job().then((value) => value ?? 'nothing', () => 'threw')
+    cut()
+    const photo = await tried(() => store.photo('a.jpg').then((p) => p?.bytes.byteLength))
+    cut()
+    const key = await tried(() => store.setting('guestKey'))
+    cut()
+    const kept = await tried(() => store.setSetting('name', 'Sam').then(() => store.setting('name')))
+    cut()
+    window.shut = true
+    const shut = [await tried(() => store.photo('a.jpg')), await tried(() => store.setting('guestKey')), await tried(() => store.setSetting('x', 1))]
+    window.shut = false
+    return { photo, key, kept, shut, after: await tried(() => store.setting('guestKey')), absent: await tried(() => store.photo('b.jpg')) }
+  })
+  assert.deepEqual(seen, { photo: 3, key: 'k', kept: 'Sam', shut: ['threw', 'threw', 'threw'], after: 'k', absent: 'nothing' })
   await context.close()
 })
 

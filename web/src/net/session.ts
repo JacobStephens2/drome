@@ -57,13 +57,21 @@ export const saveSettings = (kv: Record<string, unknown>): Promise<void> =>
 export async function openSession(store: Settings, on: Hooks): Promise<void> {
   settings = store
   hooks = on
-  session.value = (await store.setting<Session>('session')) ?? null
+  for (;;) {
+    try {
+      session.value = (await store.setting<Session>('session')) ?? null
+      break
+    } catch {
+      // Someone signed in must not look signed out because storage is slow.
+      await new Promise((resolve) => setTimeout(resolve, 3000))
+    }
+  }
   if (channel)
     channel.onmessage = async () => {
-      const saved = (await settings.setting<Session>('session')) ?? null
+      const saved = await settings.setting<Session>('session').catch(() => session.value)
       const same = saved?.accountId === session.value?.accountId
       if (!same) era++
-      session.value = saved
+      session.value = saved ?? null
       if (!same) (saved ? hooks.began : hooks.ended)()
     }
   opened()

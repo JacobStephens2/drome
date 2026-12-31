@@ -12,7 +12,7 @@ import { photoRefsIn } from './setup'
 export const lastBackupAt = signal<number | null>(null)
 
 export async function loadLastBackup(): Promise<void> {
-  lastBackupAt.value = (await model.openStore().setting<number>('lastBackupAt')) ?? null
+  lastBackupAt.value = (await model.openStore().setting<number>('lastBackupAt').catch(() => undefined)) ?? null
 }
 
 async function markBackedUp(): Promise<void> {

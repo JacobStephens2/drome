@@ -80,7 +80,13 @@ const settled = <T>(request: IDBRequest<T>) =>
 
 const finished = (tx: IDBTransaction) =>
   new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve()
+    const timer = setTimeout(() => {
+      try {
+        tx.abort()
+      } catch {}
+      reject(giveUp())
+    }, PATIENCE_MS)
+    tx.oncomplete = () => (clearTimeout(timer), resolve())
     tx.onabort = () => reject(tx.error ?? new DOMException('aborted', 'AbortError'))
   })
 
@@ -291,13 +297,22 @@ export class Store {
 
   /** Picks up what another tab saved. Call when the page comes back into view. */
   catchUp(): Promise<void> {
+    return this.#refresh()
+  }
+
+  /** `broken`: a connection that has failed and is to be replaced. */
+  #refresh(broken?: IDBDatabase): Promise<void> {
     const run = this.#queue.then(async () => {
       if (!this.#idb) return
       const before = this.#rev
       try {
+        if (this.#idb === broken) throw giveUp()
         const tx = this.#idb.transaction(KV, 'readonly')
         this.#adopt(await settled<ImageRecord | undefined>(tx.objectStore(KV).get(IMAGE)))
       } catch {
+        try {
+          this.#idb.close()
+        } catch {}
         await this.#reopen().catch(() => undefined)
       }
       if (this.#rev !== before) this.#listeners.forEach((listener) => listener())
@@ -312,15 +327,24 @@ export class Store {
     return () => this.#listeners.delete(listener)
   }
 
+  /** Something small outside the log, tried again on a fresh connection if a
+   *  phone has cut this one. It throws when that fails too: "could not look"
+   *  must never pass for "nothing there". */
+  async #steady<T>(job: (idb: IDBDatabase) => Promise<T>): Promise<T> {
+    const idb = this.#idb!
+    try {
+      return await job(idb)
+    } catch {
+      await this.#refresh(idb)
+      return await job(this.#idb!)
+    }
+  }
+
   // Small settings kept beside the database (session, "seen this" flags).
 
   async setting<T>(key: string): Promise<T | undefined> {
     if (!this.#idb) return this.#memory.get(key) as T | undefined
-    try {
-      return await settled<T>(this.#idb.transaction(KV).objectStore(KV).get(key))
-    } catch {
-      return undefined
-    }
+    return this.#steady(async (idb) => settled<T>(idb.transaction(KV).objectStore(KV).get(key)))
   }
 
   async setSetting(key: string, value: unknown): Promise<void> {
@@ -328,21 +352,20 @@ export class Store {
       this.#memory.set(key, value)
       return
     }
-    const tx = this.#idb.transaction(KV, 'readwrite', { durability: 'strict' })
-    if (value === undefined) tx.objectStore(KV).delete(key)
-    else tx.objectStore(KV).put(value, key)
-    await finished(tx)
+    await this.#steady(async (idb) => {
+      const tx = idb.transaction(KV, 'readwrite', { durability: 'strict' })
+      if (value === undefined) tx.objectStore(KV).delete(key)
+      else tx.objectStore(KV).put(value, key)
+      await finished(tx)
+    })
   }
 
+  /** Undefined only when this browser has no such picture. */
   async photo(ref: string): Promise<StoredPhoto | undefined> {
     if (!this.#idb) return undefined
-    try {
-      return await settled<StoredPhoto | undefined>(
-        this.#idb.transaction(PHOTOS).objectStore(PHOTOS).get(ref),
-      )
-    } catch {
-      return undefined
-    }
+    return this.#steady(async (idb) =>
+      settled<StoredPhoto | undefined>(idb.transaction(PHOTOS).objectStore(PHOTOS).get(ref)),
+    )
   }
 
   async photoRefs(): Promise<string[]> {

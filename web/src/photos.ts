@@ -101,11 +101,15 @@ export interface DayPhotos {
   here: { ref: string; photo: StoredPhoto }[]
   /** A picture was logged, but this browser has none of the day's. */
   elsewhere: boolean
+  /** Storage did not answer: there may be a picture. */
+  unread: boolean
 }
 
 export async function loadPhotos(refs: string[]): Promise<DayPhotos> {
   const store = model.openStore()
-  const found = await Promise.all(refs.map(async (ref) => ({ ref, photo: await store.photo(ref) })))
+  let unread = false
+  const look = (ref: string) => store.photo(ref).catch(() => void (unread = true))
+  const found = await Promise.all(refs.map(async (ref) => ({ ref, photo: (await look(ref)) ?? undefined })))
   const here = found.filter((p): p is DayPhotos['here'][number] => p.photo !== undefined)
-  return { here, elsewhere: refs.length > 0 && here.length === 0 }
+  return { here, elsewhere: !unread && refs.length > 0 && here.length === 0, unread }
 }

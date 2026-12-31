@@ -54,6 +54,7 @@ export function KeepSafeOffer() {
     void sessionReady
       .then(() => openStore().setting<PutAway>('keepSafe'))
       .then((saved) => (putAway.value = saved ?? null))
+      .catch(() => undefined)
   }, [])
   if (!offering.value) return null
   const dismiss = () => {

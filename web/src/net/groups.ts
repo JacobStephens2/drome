@@ -62,7 +62,7 @@ function show({ groups, waiting }: Pick<Kept, 'groups' | 'waiting'>): void {
 }
 
 export async function showKeptGroups(): Promise<void> {
-  const kept = await model.openStore().setting<Kept>('groups')
+  const kept = await model.openStore().setting<Kept>('groups').catch(() => undefined)
   if (kept && kept.account === session.value?.accountId && !inAnyGroup.value) show(kept)
 }
 
@@ -215,7 +215,7 @@ export async function nudge(groupId: string, handle: string): Promise<void> {
 
 /** The name this person used last, for the next form. */
 export const lastName = async (): Promise<string> =>
-  (await (await storeReady).setting<string>('displayName')) ?? ''
+  (await (await storeReady).setting<string>('displayName').catch(() => undefined)) ?? ''
 
 const rememberName = (name: string) =>
   model.openStore().setSetting('displayName', name).catch(() => undefined)

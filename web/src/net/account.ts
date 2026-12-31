@@ -103,7 +103,15 @@ async function open(opened: Store): Promise<void> {
   void forgetGuest().catch(() => undefined)
   if (session.value) began()
   else if (!model.challenge.value && !__PREVIEW__) await recover()
-  if (await store.setting('pendingJoins')) void settleJoins()
+  settleAnyJoins()
+}
+
+/** `settleJoins` tries again by itself, so when in doubt it is asked. */
+function settleAnyJoins(): void {
+  void store
+    .setting('pendingJoins')
+    .catch(() => true)
+    .then((joins) => joins && settleJoins())
 }
 
 /** Empty storage and a cookie from before: the days come back by themselves. */
@@ -155,7 +163,7 @@ function back(): void {
   void forgetGuest().catch(() => undefined)
   void syncNow()
   refreshGroupsAndNudges(true)
-  void store.setting('pendingJoins').then((joins) => joins && settleJoins())
+  settleAnyJoins()
 }
 
 async function fetchEntitlement(): Promise<void> {
@@ -296,7 +304,7 @@ interface Absorb {
  *  server has answered, so a lost connection never leaves the person twice in
  *  a group. */
 async function absorbGuest(): Promise<void> {
-  const guest = await store.setting<Absorb>('absorb')
+  const guest = await store.setting<Absorb>('absorb').catch(() => undefined)
   if (!guest || guest.account !== session.value?.accountId) return
   try {
     await authed((token) => api.absorbGuest(guest.key, token))
