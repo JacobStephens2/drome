@@ -99,16 +99,19 @@ test('two tabs logging at the same time keep every log', async () => {
 
 test('killed at any moment, every reported log survives', async () => {
   const rounds = Number(process.env.KILLS ?? 12)
-  await Promise.all(
-    [0, 1, 2].map(async () => {
-      const dir = profile()
-      after(() => kill(dir)) // Or a failure here would never let the run end.
-      let context = await launch(dir)
+  let failed
+  const life = async (name) => {
+    const dir = profile()
+    let context
+    let round = 0
+    let saved = 0
+    const listen = () => context.exposeBinding('reported', (_source, n) => void (saved = n))
+    try {
+      context = await launch(dir)
       let page = await open(context)
       await start(page)
-      let saved = 0
-      await context.exposeBinding('reported', (_source, n) => void (saved = n))
-      for (let round = 0; round < rounds; round++) {
+      await listen()
+      for (; round < rounds && !failed; round++) {
         const base = await total(page)
         assert.equal(base % 10, 0)
         await page.evaluate((base) => {
@@ -123,15 +126,23 @@ test('killed at any moment, every reported log survives', async () => {
         kill(dir)
         await context.close().catch(() => {})
         context = await launch(dir)
-        await context.exposeBinding('reported', (_source, n) => void (saved = n))
+        await listen()
         page = await open(context)
         const found = await total(page)
-        assert.ok(found >= saved, `reported ${saved}, found ${found}`)
+        assert.ok(found >= saved, `LOST A LOG: reported ${saved}, found ${found}`)
       }
-      assert.ok(saved > 0)
-      await context.close()
-    }),
-  )
+      assert.ok(saved > 0 || failed)
+    } catch (error) {
+      // Said at once: a run that is cut short prints no summary.
+      console.error(`browser ${name}, kill ${round}, reported ${saved}:`, error)
+      failed ??= error
+    } finally {
+      kill(dir)
+      await context?.close().catch(() => {})
+    }
+  }
+  await Promise.all([1, 2, 3].map(life))
+  if (failed) throw failed
 })
 
 test('storage that fails once at the start, or for good, never hides the days', async () => {

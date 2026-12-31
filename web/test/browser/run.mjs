@@ -20,7 +20,7 @@ if (unknown.length) {
 const chosen = wanted.length ? wanted : all
 const run = (names) =>
   names.length === 0 ||
-  spawnSync(process.execPath, ['--test', '--test-concurrency=2', '--test-reporter=spec', ...names.map((name) => join(here, `${name}.test.mjs`))], { stdio: 'inherit' }).status === 0
+  spawnSync(process.execPath, ['--test', '--test-force-exit', '--test-concurrency=2', '--test-reporter=spec', ...names.map((name) => join(here, `${name}.test.mjs`))], { stdio: 'inherit' }).status === 0
 
 const together = run(chosen.filter((name) => name !== 'speed'))
 const alone = run(chosen.filter((name) => name === 'speed'))
