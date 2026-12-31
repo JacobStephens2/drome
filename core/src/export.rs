@@ -61,7 +61,13 @@ pub fn parse_snapshot(json: &str) -> Result<Snapshot> {
             snap.export_schema_version
         )));
     }
+    snap.challenge.created_at.check_storable()?;
     for e in &snap.events {
+        LocalInstant {
+            epoch_secs: e.logged_at_epoch,
+            tz_offset_secs: e.tz_offset_secs,
+        }
+        .check_storable()?;
         if e.uuid.trim().is_empty() {
             return Err(DromeError::InvalidArgument(
                 "snapshot event with empty uuid".into(),

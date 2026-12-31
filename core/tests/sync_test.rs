@@ -1008,3 +1008,55 @@ fn a_malformed_synced_event_is_refused_and_the_store_stays_readable() {
         store.export_json(now).expect("export");
     }
 }
+
+/// The first instants chrono cannot give a day to, either way. Stored, one of
+/// them made every later read fail, whatever date it was logged for.
+#[test]
+fn an_instant_no_clock_shows_is_refused_everywhere() {
+    let (_dir, store) = store_a();
+    let challenge = store.active_challenge().unwrap().unwrap();
+    let real = at("2026-07-04", 12, 0);
+    for epoch_secs in [8_210_266_876_800, -8_334_601_228_801, i64::MAX, i64::MIN] {
+        let never = LocalInstant {
+            epoch_secs,
+            tz_offset_secs: 0,
+        };
+        assert!(store.set_water_goal(4_000, never).is_err());
+        assert!(store.set_day_cutoff(200, never).is_err());
+        assert!(store.revoke_event("x".into(), never).is_err());
+
+        let prepared = store.prepare_sync(CTX.into(), 500).expect("prepare");
+        let mut event = config_response(prepared.config_json.clone());
+        event.events = vec![WireEvent {
+            uuid: "far".into(),
+            challenge_id: challenge.id.clone(),
+            logged_at_epoch: epoch_secs,
+            tz_offset_secs: 0,
+            effective_date: Some("2026-07-04".into()),
+            kind: "diet_ok".into(),
+            payload_json: "{}".into(),
+            schema_version: 2,
+        }];
+        assert!(store
+            .apply_sync_response(prepared.local_context.clone(), event)
+            .is_err());
+
+        let mut config: serde_json::Value = serde_json::from_str(&prepared.config_json).unwrap();
+        config["challenge"]["updated_at_epoch"] = (real.epoch_secs + 9).into();
+        config["challenge"]["challenge"]["created_at"]["epoch_secs"] = epoch_secs.into();
+        assert!(store
+            .apply_sync_response(prepared.local_context, config_response(config.to_string()))
+            .is_err());
+
+        let (_other_dir, other) = open_store();
+        assert!(other
+            .create_challenge(challenge_cfg("2026-07-04", never))
+            .is_err());
+        let mut backup: serde_json::Value =
+            serde_json::from_str(&store.export_json(real).unwrap()).unwrap();
+        backup["challenge"]["created_at"]["epoch_secs"] = epoch_secs.into();
+        assert!(other.import_json(backup.to_string()).is_err());
+
+        store.export_json(real).expect("still readable");
+    }
+}

@@ -172,7 +172,7 @@ pub fn validate_wire_event(e: &WireEvent) -> Result<()> {
         epoch_secs: e.logged_at_epoch,
         tz_offset_secs: e.tz_offset_secs,
     }
-    .wall_secs()?;
+    .check_storable()?;
     if let Some(date) = &e.effective_date {
         time::parse_date(date)?;
     }
@@ -198,6 +198,7 @@ pub fn validate_wire_event(e: &WireEvent) -> Result<()> {
 /// which would otherwise 500 the whole group view.
 pub fn validate_challenge_slot(slot: &ConfigChallengeSlot) -> Result<()> {
     let c = &slot.challenge;
+    c.created_at.check_storable()?;
     crate::api::validate_challenge_config(
         &c.start_date,
         c.length_days,
@@ -607,6 +608,7 @@ fn apply_challenge_slot(conn: &Connection, slot: &ConfigChallengeSlot, force: bo
     }
     let c = &slot.challenge;
     validate_wire_id(&c.id, "challenge id")?;
+    c.created_at.check_storable()?;
     crate::api::validate_challenge_config(
         &c.start_date,
         c.length_days,

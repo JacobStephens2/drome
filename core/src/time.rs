@@ -22,12 +22,28 @@ pub struct LocalInstant {
     pub tz_offset_secs: i32,
 }
 
+/// Midnight on 0002-01-01 and 9998-01-01. Every date near an instant between
+/// them (a cutoff earlier, closes later) still prints as four-digit years, the
+/// only form `parse_date` reads back.
+const STORABLE_WALL_SECS: std::ops::Range<i64> = -62_104_060_800..253_339_228_800;
+
 impl LocalInstant {
     /// Seconds on the "local wall clock" axis (epoch shifted by the offset).
     pub fn wall_secs(&self) -> Result<i64> {
         self.epoch_secs
             .checked_add(i64::from(self.tz_offset_secs))
             .ok_or(DromeError::TimeOutOfRange)
+    }
+
+    /// Fails for an instant no real clock shows. Once stored, one without a
+    /// calendar day would make every later read fail, so each write, import
+    /// and synced event passes through here.
+    pub fn check_storable(&self) -> Result<()> {
+        if STORABLE_WALL_SECS.contains(&self.wall_secs()?) {
+            Ok(())
+        } else {
+            Err(DromeError::TimeOutOfRange)
+        }
     }
 }
 
