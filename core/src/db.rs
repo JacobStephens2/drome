@@ -130,9 +130,37 @@ pub fn open(db_path: &str) -> Result<Connection> {
     // journal_mode returns a result row; query it rather than execute it.
     let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    prepare(&conn)?;
+    Ok(conn)
+}
+
+/// Everything about a connection that does not depend on where the DB lives.
+fn prepare(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(APPEND_ONLY_TRIGGERS_SQL)?;
+    Ok(())
+}
+
+/// An in-memory DB, loaded from the bytes of an earlier one when given.
+#[cfg(feature = "image")]
+pub fn open_image(image: Option<&[u8]>) -> Result<Connection> {
+    let mut conn = Connection::open_in_memory()?;
+    if let Some(bytes) = image {
+        if bytes.is_empty() {
+            return Err(crate::error::DromeError::InvalidArgument(
+                "empty database image".into(),
+            ));
+        }
+        conn.deserialize_read_exact("main", bytes, bytes.len(), false)?;
+        let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if check != "ok" {
+            return Err(crate::error::DromeError::InvalidArgument(format!(
+                "damaged database image: {check}"
+            )));
+        }
+    }
+    prepare(&conn)?;
     Ok(conn)
 }

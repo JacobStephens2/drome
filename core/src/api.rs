@@ -72,7 +72,7 @@ pub struct Challenge {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Deserialize)]
 pub struct NewChallenge {
     pub ruleset: RulesetKind,
     pub start_date: String,
@@ -102,7 +102,7 @@ pub struct ExtraDef {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Deserialize)]
 pub struct BackfilledDay {
     pub date: String,
     pub water: bool,
@@ -121,7 +121,7 @@ pub struct BackfilledDay {
 /// A core task `revoke_task` can un-complete. Workouts and water are
 /// deliberately NOT here: they already revoke entry-by-entry
 /// (`WorkoutEntry.event_uuid` / the `water_log` ledger + `revoke_event`).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum, Deserialize)]
 pub enum RevocableTask {
     Diet,
     NoJunk,
@@ -213,7 +213,7 @@ pub struct WeekExtraState {
     pub done_on_date: Option<String>,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct TodayState {
     pub date: String,
     /// Clamped to [1, length_days]; `out_of_range` carries the truth.
@@ -246,7 +246,7 @@ pub struct ChallengeSummary {
     pub length_days: u32,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct DayBrief {
     pub date: String,
     pub day_index: i64,
@@ -256,7 +256,7 @@ pub struct DayBrief {
     pub is_closed: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct DayBoardSnapshot {
     pub challenge: Challenge,
     pub today: TodayState,
@@ -267,14 +267,14 @@ pub struct DayBoardSnapshot {
     pub history: Option<Vec<DayBrief>>,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct ShareCardWorkout {
     pub duration_min: u32,
     pub outdoor: bool,
 }
 
 /// Share-card payload. Never carries photo refs or workout notes.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct ShareCardData {
     pub date: String,
     pub day_index: u32,
@@ -304,7 +304,7 @@ pub struct ShareCardData {
 /// clips instead of debiting later pours), so the two only diverge — the day
 /// reading higher, never lower — after a revoke has reordered history
 /// underneath a validated adjustment.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Serialize)]
 pub struct WaterLogEntry {
     pub event_uuid: String,
     /// Positive for `water_add`, negative for `water_adjust`.
@@ -315,7 +315,7 @@ pub struct WaterLogEntry {
     pub retro: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct LogResult {
     pub event_uuid: String,
     pub day_state: DayState,
@@ -1529,6 +1529,26 @@ impl DromeStore {
             outcome: sync::SyncOutcome::Applied,
             inserted,
         })
+    }
+}
+
+/// The whole database as bytes, for hosts that own persistence themselves
+/// (docs/WEB.md "Durable storage"). Not part of the UniFFI surface.
+#[cfg(feature = "image")]
+impl DromeStore {
+    /// Opens a store held in memory, from an earlier `image()` or empty.
+    /// A damaged image is an error, never a half-read store.
+    pub fn open_image(image: Option<&[u8]>) -> Result<Arc<Self>, DromeError> {
+        Ok(Arc::new(Self {
+            conn: Mutex::new(db::open_image(image)?),
+        }))
+    }
+
+    /// The database as it stands between transactions.
+    pub fn image(&self) -> Result<Vec<u8>, DromeError> {
+        let conn = self.lock()?;
+        let data = conn.serialize("main")?;
+        Ok(data.to_vec())
     }
 }
 

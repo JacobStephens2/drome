@@ -50,14 +50,14 @@ pub struct PullResult {
 
 /// Local account context and reset generation captured by `prepare_sync`.
 /// The client passes this back to `apply_sync_response` after the request.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Serialize, Deserialize)]
 pub struct SyncContext {
     pub context: String,
     pub reset_epoch: i64,
 }
 
 /// A consistent snapshot of the request fields and their local context.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Serialize)]
 pub struct PreparedSync {
     pub local_context: SyncContext,
     pub device_id: String,
@@ -68,7 +68,7 @@ pub struct PreparedSync {
 
 /// The data the store persists from a successful sync response. The optional
 /// winner ID comes from the server's `active_challenge_conflict` field.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Deserialize)]
 pub struct SyncResponseChanges {
     pub acked_uuids: Vec<String>,
     pub config_json: String,
