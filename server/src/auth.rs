@@ -14,10 +14,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
+use crate::group_pass::GroupPass;
 use crate::AppState;
 
 /// Sessions live 30 days; a refresh rotates both tokens and resets the clock.
 const SESSION_TTL_SECS: i64 = 30 * 24 * 3_600;
+/// Sessions one account keeps, newest first. A guest key opens a new one as
+/// often as its holder likes.
+const MAX_SESSIONS: i64 = 20;
 
 /// Email OTP limits for code expiry, per-code failures, resend, and the
 /// longer per-address failure window (docs/PHASE2.md "Auth").
@@ -754,7 +758,7 @@ pub(crate) async fn attach_email(
 }
 
 /// True when nothing but guest keys leads to this account.
-fn is_guest_only(conn: &Connection, account_id: i64) -> Result<bool, ApiError> {
+pub(crate) fn is_guest_only(conn: &Connection, account_id: i64) -> Result<bool, ApiError> {
     conn.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM account_identity
          WHERE account_id = ?1 AND identity NOT LIKE 'guest:%')",
@@ -845,6 +849,24 @@ pub(crate) async fn guest_auth(
     )
 }
 
+/// Refuses anything but a JSON request. These two routes act on the cookie
+/// alone, and JSON is what a form on another site can't send.
+fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if is_json {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "json_required",
+        "send this as application/json",
+    ))
+}
+
 /// `POST /v1/auth/guest/recover` — the browser lost its storage but kept the
 /// cookie: hand back a session and the key. 204 when there is nothing to
 /// recover. Never creates an account.
@@ -852,6 +874,7 @@ pub async fn guest_recover(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    require_json(&headers)?;
     let nothing = || StatusCode::NO_CONTENT.into_response();
     let Some(cookie) = guest_cookie_value(&headers) else {
         return Ok(nothing());
@@ -892,7 +915,11 @@ pub async fn guest_recover(
 }
 
 /// `POST /v1/auth/guest/forget` — clear the cookie. The account stays.
-pub async fn guest_forget(State(state): State<AppState>) -> Result<Response, ApiError> {
+pub async fn guest_forget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_json(&headers)?;
     guest_response(
         guest_cookie(&state, None),
         StatusCode::NO_CONTENT.into_response(),
@@ -934,7 +961,8 @@ fn guest_cookie_value(headers: &HeaderMap) -> Option<String> {
         .map(|(_, value)| value.to_owned())
 }
 
-/// Inserts a fresh session for `account_id` and returns its tokens.
+/// Inserts a fresh session for `account_id` and returns its tokens. Clears out
+/// expired sessions, and the account's oldest past `MAX_SESSIONS`.
 fn issue_session(
     conn: &rusqlite::Connection,
     account_id: i64,
@@ -954,6 +982,19 @@ fn issue_session(
             now,
             expires_at
         ],
+    )
+    .map_err(ApiError::internal)?;
+    conn.execute(
+        "DELETE FROM session WHERE expires_at_epoch <= ?1",
+        params![now],
+    )
+    .map_err(ApiError::internal)?;
+    // By expiry, so a device that keeps refreshing an old session keeps it.
+    conn.execute(
+        "DELETE FROM session WHERE account_id = ?1 AND id NOT IN (
+             SELECT id FROM session WHERE account_id = ?1
+             ORDER BY expires_at_epoch DESC, id DESC LIMIT ?2)",
+        params![account_id, MAX_SESSIONS],
     )
     .map_err(ApiError::internal)?;
     Ok(AuthResponse {
@@ -1116,13 +1157,25 @@ pub async fn delete_account(
     // and a privacy failure). Without the tx, each autocommitted delete lands
     // before a later FK failure, stranding exactly that state.
     let tx = conn.transaction().map_err(ApiError::internal)?;
+    remove_account(&tx, account.id, &state.group_pass)?;
+    tx.commit().map_err(ApiError::internal)?;
+    state.presence.forget(account.id);
+    guest_response(
+        guest_cookie(&state, None),
+        StatusCode::NO_CONTENT.into_response(),
+    )
+}
+
+/// Deletes the account and everything that belongs to it. Call it inside a
+/// transaction.
+fn remove_account(conn: &Connection, account_id: i64, pass: &GroupPass) -> Result<(), ApiError> {
     // Groups that are about to have a free seat.
     let left_groups: Vec<String> = {
-        let mut stmt = tx
+        let mut stmt = conn
             .prepare("SELECT group_id FROM membership WHERE account_id = ?1")
             .map_err(ApiError::internal)?;
         let rows = stmt
-            .query_map(params![account.id], |r| r.get(0))
+            .query_map(params![account_id], |r| r.get(0))
             .map_err(ApiError::internal)?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(ApiError::internal)?
@@ -1140,26 +1193,26 @@ pub async fn delete_account(
         "DELETE FROM account_link_code WHERE account_id = ?1",
         "DELETE FROM account_identity WHERE account_id = ?1",
     ] {
-        tx.execute(sql, params![account.id])
+        conn.execute(sql, params![account_id])
             .map_err(ApiError::internal)?;
     }
     // Each seat given up goes to whoever has waited longest.
     for group_id in &left_groups {
-        crate::groups::admit_waiting(&tx, group_id, &state.group_pass)?;
+        crate::groups::admit_waiting(conn, group_id, pass)?;
     }
     // Groups the account was the LAST member of are now empty: delete them (and
     // any nudges that referenced them) so no orphan rows survive.
-    tx.execute(
+    conn.execute(
         "DELETE FROM nudge WHERE group_id NOT IN (SELECT DISTINCT group_id FROM membership)",
         [],
     )
     .map_err(ApiError::internal)?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM groups WHERE id NOT IN (SELECT DISTINCT group_id FROM membership)",
         [],
     )
     .map_err(ApiError::internal)?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM group_waiting WHERE group_id NOT IN (SELECT id FROM groups)",
         [],
     )
@@ -1170,14 +1223,52 @@ pub async fn delete_account(
     // foreign-key check. Hand it to the longest-standing member (every
     // surviving group has one, since empty groups were just deleted) so no
     // reference to the departing account is left before we delete it.
-    tx.execute(crate::db::REASSIGN_ABSENT_ORGANIZERS_SQL, [])
+    conn.execute(crate::db::REASSIGN_ABSENT_ORGANIZERS_SQL, [])
         .map_err(ApiError::internal)?;
     // Now nothing references the account: delete it.
-    tx.execute("DELETE FROM account WHERE id = ?1", params![account.id])
+    conn.execute("DELETE FROM account WHERE id = ?1", params![account_id])
         .map_err(ApiError::internal)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/account/absorb-guest  { guest_key }
+// ---------------------------------------------------------------------------
+
+/// Someone used Drome as a guest and then signed in to an account they already
+/// had. Moves the guest's places in groups here and ends the guest account, so
+/// they are not in their groups twice. Both credentials are needed: the bearer
+/// token of the account that stays and the key of the one that goes. The days
+/// are the client's to move.
+pub(crate) async fn absorb_guest(
+    State(state): State<AppState>,
+    Extension(account): Extension<Account>,
+    Json(req): Json<GuestAuthRequest>,
+) -> Result<StatusCode, ApiError> {
+    let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+    let tx = conn.transaction().map_err(ApiError::internal)?;
+    // The account may have been deleted since the middleware ran.
+    load_account(&tx, account.id)?;
+    let Some(guest) = identity_owner(&tx, &guest_identity(&req.guest_key))? else {
+        return Err(ApiError::not_found("no account opens with that key"));
+    };
+    if guest == account.id {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "same_account",
+            "that key already opens this account",
+        ));
+    }
+    if !is_guest_only(&tx, guest)? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_a_guest",
+            "that account has its own sign-in, so it stays",
+        ));
+    }
+    crate::groups::move_places(&tx, guest, account.id)?;
+    remove_account(&tx, guest, &state.group_pass)?;
     tx.commit().map_err(ApiError::internal)?;
-    guest_response(
-        guest_cookie(&state, None),
-        StatusCode::NO_CONTENT.into_response(),
-    )
+    state.presence.forget(guest);
+    Ok(StatusCode::NO_CONTENT)
 }

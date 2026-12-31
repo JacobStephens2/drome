@@ -1,9 +1,10 @@
 //! The group pass (docs/WEB.md "Group pass"): one payment by the organizer
 //! lets a group grow past its free seats, for good.
 //!
-//! Two promises shape this file. Nobody is ever refused: past the limit people
-//! wait, and are let in the moment there is a seat. And a pass, once paid, is
-//! never taken back by the server, whatever happens to the payment later.
+//! Two promises shape this file. Past the limit people wait, and are let in the
+//! moment there is a seat; only an app that can't show waiting is told the group
+//! is full. And a pass, once paid, is never taken back by the server, whatever
+//! happens to the payment later.
 //!
 //! Stripe learns the group's random id and nothing else: no names, no emails,
 //! no account ids. Keys, signatures and payloads are never logged.
@@ -38,10 +39,9 @@ pub const CURRENCY: &str = "usd";
 const PRODUCT: &str = "drome_group_pass";
 /// How far a webhook's timestamp may be from our clock.
 const SIGNATURE_TOLERANCE_SECS: i64 = 5 * 60;
-/// Two taps inside one window open the same Stripe page.
+/// Two taps at once open the same Stripe page (see `checkout`).
 const CHECKOUT_WINDOW_SECS: i64 = 10 * 60;
-/// Stripe wants at least 30 minutes; shorter pages mean fewer stale ones that
-/// could be paid twice.
+/// Stripe wants at least 30 minutes.
 const CHECKOUT_LIFETIME_SECS: i64 = 60 * 60;
 
 /// Everything the pass needs from the environment. No `Debug`: it holds a
@@ -211,7 +211,8 @@ pub async fn checkout(
     Extension(account): Extension<Account>,
     Path(group_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    {
+    let now = state.now_epoch();
+    let earlier_pages: i64 = {
         let conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
         // Not a member: the same 404 as a group that doesn't exist.
         groups::require_membership(&conn, account.id, &group_id)?;
@@ -244,12 +245,20 @@ pub async fn checkout(
                 "this group doesn't need a pass",
             ));
         }
-    } // Lock dropped before the call to Stripe.
+        if let Some(url) = open_page(&conn, &group_id, now)? {
+            return Ok(Json(json!({ "url": url })));
+        }
+        conn.query_row(
+            "SELECT COUNT(*) FROM group_pass_checkout WHERE group_id = ?1",
+            params![group_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::internal)?
+    }; // Lock dropped before the call to Stripe.
     let Some(provider) = state.group_pass.checkout.clone() else {
         return Err(ApiError::internal("pass needed without a provider"));
     };
 
-    let now = state.now_epoch();
     let window = now.div_euclid(CHECKOUT_WINDOW_SECS);
     let amount_cents = state.group_pass.price_cents;
     let back = |result: &str| format!("{}/app/#group={group_id}&pass={result}", state.public_url);
@@ -261,7 +270,10 @@ pub async fn checkout(
         // Stripe compares the whole request under an idempotency key, so every
         // field has to be the same for the whole window.
         expires_at_epoch: (window + 1) * CHECKOUT_WINDOW_SECS + CHECKOUT_LIFETIME_SECS,
-        idempotency_key: format!("drome-group-pass-{group_id}-{amount_cents}-{window}"),
+        // The count tells a new page from one that has since become useless.
+        idempotency_key: format!(
+            "drome-group-pass-{group_id}-{amount_cents}-{window}-{earlier_pages}"
+        ),
         group_id,
     };
     let (req, session) = tokio::task::spawn_blocking(move || {
@@ -280,18 +292,38 @@ pub async fn checkout(
     let conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
     conn.execute(
         "INSERT OR IGNORE INTO group_pass_checkout
-             (session_id, group_id, amount_cents, currency, created_at_epoch)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+             (session_id, group_id, amount_cents, currency, created_at_epoch, url,
+              expires_at_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             session.id,
             req.group_id,
             req.amount_cents,
             req.currency,
-            now
+            now,
+            session.url,
+            req.expires_at_epoch
         ],
     )
     .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "url": session.url })))
+    // Another tap may have been first after all. Everyone gets that page.
+    let url = open_page(&conn, &req.group_id, now)?.unwrap_or(session.url);
+    Ok(Json(json!({ "url": url })))
+}
+
+/// The page already open for this group, if any. Handing out that one instead
+/// of a second is what keeps a group from being paid for twice: Stripe takes
+/// one payment per page, and shows a page that was just paid as done.
+fn open_page(conn: &Connection, group_id: &str, now: i64) -> Result<Option<String>, ApiError> {
+    conn.query_row(
+        "SELECT url FROM group_pass_checkout
+         WHERE group_id = ?1 AND expires_at_epoch > ?2
+         ORDER BY rowid LIMIT 1",
+        params![group_id, now],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(ApiError::internal)
 }
 
 // ---------------------------------------------------------------------------
@@ -354,6 +386,15 @@ pub async fn webhook(
             "checkout.session.completed" | "checkout.session.async_payment_succeeded" => {
                 record_payment(&tx, &state.group_pass, &event, now)?
             }
+            // The page can't be paid any more, so the next tap opens a new one.
+            "checkout.session.async_payment_failed" | "checkout.session.expired" => {
+                tx.execute(
+                    "UPDATE group_pass_checkout SET expires_at_epoch = MIN(expires_at_epoch, ?1)
+                     WHERE session_id = ?2",
+                    params![now, event.data.object["id"].as_str()],
+                )
+                .map_err(ApiError::internal)?;
+            }
             "charge.refunded" => record_refund(&tx, &event.data.object, now)?,
             _ => {}
         }
@@ -408,20 +449,26 @@ fn record_payment(
         return unmatched("unexpected amount");
     }
 
-    conn.execute(
-        "INSERT OR IGNORE INTO group_pass_payment
+    let first_heard = conn
+        .execute(
+            "INSERT OR IGNORE INTO group_pass_payment
              (session_id, group_id, payment_intent, amount_cents, currency, paid_at_epoch)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            session_id,
-            group_id,
-            text(&session["payment_intent"]),
-            amount_cents,
-            currency,
-            now
-        ],
-    )
-    .map_err(ApiError::internal)?;
+            params![
+                session_id,
+                group_id,
+                text(&session["payment_intent"]),
+                amount_cents,
+                currency,
+                now
+            ],
+        )
+        .map_err(ApiError::internal)?
+        == 1;
+    if !first_heard {
+        // A second event about the same payment.
+        return Ok(());
+    }
     let activated = conn
         .execute(
             "UPDATE groups SET pass_paid_at_epoch = ?1
@@ -430,27 +477,17 @@ fn record_payment(
         )
         .map_err(ApiError::internal)?;
     if activated == 0 {
-        // Also reached by a second event for the same payment, which is fine.
-        let payments: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM group_pass_payment WHERE group_id = ?1",
-                params![group_id],
-                |r| r.get(0),
-            )
-            .map_err(ApiError::internal)?;
-        let group_exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM groups WHERE id = ?1",
-                params![group_id],
-                |r| r.get(0),
-            )
-            .map_err(ApiError::internal)?;
-        if !group_exists {
-            return unmatched("the group no longer exists");
-        }
-        if payments > 1 {
-            return unmatched("the group had already paid");
-        }
+        // The money bought nothing: the group had already paid, or was deleted
+        // while someone was on the payment page.
+        conn.execute(
+            "UPDATE group_pass_payment SET needs_refund = 1 WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(ApiError::internal)?;
+        eprintln!(
+            "[group-pass] REFUND NEEDED in Stripe, the group had already paid or is gone: {}",
+            event.id
+        );
         return Ok(());
     }
     groups::admit_waiting(conn, &group_id, pass)

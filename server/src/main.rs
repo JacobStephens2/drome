@@ -110,8 +110,8 @@ async fn main() {
     };
 
     if let Err(e) = groups::admit_all_waiting(&mut conn, &group_pass) {
-        eprintln!("failed to settle waiting group members: {e}");
-        std::process::exit(1);
+        // Nothing depends on it: a group settles again when its next seat opens.
+        eprintln!("WARNING: some groups with people waiting could not be settled: {e}");
     }
 
     // Email OTP sender: Resend when configured, else a stderr logger (the flow

@@ -24,6 +24,7 @@ pub mod error;
 pub mod group_pass;
 pub mod groups;
 pub mod jwks;
+mod presence;
 pub mod seasons;
 pub mod stats;
 pub mod sync;
@@ -32,6 +33,7 @@ use crate::email::{EmailSender, LogSender};
 use crate::error::ApiError;
 use crate::group_pass::GroupPass;
 use crate::jwks::AppleVerifier;
+use crate::presence::PresenceCache;
 
 /// Injected clock (seconds since epoch), swappable in tests.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -104,6 +106,7 @@ pub struct AppState {
     /// Where the web app lives, without a trailing slash.
     pub(crate) public_url: String,
     open_seasons: Vec<&'static str>,
+    pub(crate) presence: Arc<PresenceCache>,
     clock: Clock,
     buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
     /// Separate namespace so anonymous-auth throttling never interacts with the
@@ -135,6 +138,7 @@ impl AppState {
             group_pass: GroupPass::off(),
             public_url: DEFAULT_PUBLIC_URL.to_owned(),
             open_seasons: Vec::new(),
+            presence: Arc::default(),
             clock: Arc::new(system_now),
             buckets: Arc::default(),
             auth_ip_buckets: Arc::default(),
@@ -393,6 +397,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/account", delete(auth::delete_account))
         .route("/v1/account/link/code", post(auth::issue_account_link_code))
         .route("/v1/account/email", post(auth::attach_email))
+        .route("/v1/account/absorb-guest", post(auth::absorb_guest))
         .route_layer(from_fn_with_state(state.clone(), auth::require_auth));
 
     // Anonymous token-minting endpoints: per-IP rate limited (they do real RSA
@@ -425,7 +430,7 @@ pub fn build_router(state: AppState) -> Router {
     // Drome in the browser, before anyone has an account (docs/WEB.md).
     let public_read = Router::new()
         .route("/v1/web/config", get(web_config))
-        .route("/v1/invites/:code", get(groups::get_invite))
+        .route("/v1/invites", post(groups::invite))
         .route_layer(from_fn_with_state(
             state.clone(),
             auth::public_read_rate_limit,

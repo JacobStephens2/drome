@@ -35,7 +35,38 @@ pub fn report(conn: &Connection, now_epoch: i64) -> Result<String> {
     }
     line(&mut out, "");
     accounts_report(conn, now_epoch, &mut out)?;
+    refunds_report(conn, &mut out)?;
     Ok(out)
+}
+
+/// Group pass payments that bought nothing and have not been given back.
+fn refunds_report(conn: &Connection, out: &mut String) -> Result<()> {
+    let sold: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('group_pass_payment')
+         WHERE name = 'needs_refund'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !sold {
+        return Ok(());
+    }
+    let (payments, to_refund): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE needs_refund AND refunded_at_epoch IS NULL)
+         FROM group_pass_payment",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    line(out, "");
+    line(out, &format!("Group passes paid: {payments}"));
+    line(out, &format!("Payments to refund in Stripe: {to_refund}"));
+    if to_refund > 0 {
+        line(
+            out,
+            "These paid for a group that already had its pass, or that no longer exists.",
+        );
+        line(out, "Look for \"REFUND NEEDED\" in the server log.");
+    }
+    Ok(())
 }
 
 fn line(out: &mut String, text: &str) {

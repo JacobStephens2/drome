@@ -10,6 +10,7 @@
 //! one is newer.
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::{Extension, Json};
 use drome_core::sync::{lww_wins, validate_challenge_slot, validate_wire_event};
 use drome_core::time::{days_from_epoch, parse_date};
@@ -20,7 +21,7 @@ use drome_core::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::Account;
+use crate::auth::{is_guest_only, Account};
 use crate::error::ApiError;
 use crate::AppState;
 
@@ -32,6 +33,79 @@ const MAX_WIRE_ID_LEN: usize = 64;
 /// an unbounded batch janks the UI. The client re-triggers a round-trip while
 /// `more` is set, draining the backlog across round-trips (mirroring push).
 const PULL_LIMIT: i64 = 500;
+
+/// What one account may store. A full 75 days is about 3,000 events of some 60
+/// bytes each, so nobody using the app comes near this.
+struct Limits {
+    events: i64,
+    /// All event payloads together.
+    payload_bytes: i64,
+    challenges: i64,
+}
+
+/// For a guest: an account that costs nothing to make.
+const GUEST_LIMITS: Limits = Limits {
+    events: 8_000,
+    payload_bytes: 2_000_000,
+    challenges: 20,
+};
+const ACCOUNT_LIMITS: Limits = Limits {
+    events: 20_000,
+    payload_bytes: 8_000_000,
+    challenges: 50,
+};
+/// One config slot (a challenge, its presets or its extras) as JSON.
+const MAX_SLOT_LEN: usize = 32 * 1024;
+
+impl Limits {
+    fn of(conn: &Connection, account_id: i64) -> Result<&'static Self, ApiError> {
+        Ok(if is_guest_only(conn, account_id)? {
+            &GUEST_LIMITS
+        } else {
+            &ACCOUNT_LIMITS
+        })
+    }
+}
+
+/// What an account may still add to its events.
+struct Room {
+    events: i64,
+    payload_bytes: i64,
+}
+
+impl Room {
+    fn left(conn: &Connection, account_id: i64) -> Result<Self, ApiError> {
+        let limits = Limits::of(conn, account_id)?;
+        let (events, payload_bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(octet_length(payload)), 0)
+                 FROM event WHERE account_id = ?1",
+                params![account_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(ApiError::internal)?;
+        Ok(Self {
+            events: limits.events - events,
+            payload_bytes: limits.payload_bytes - payload_bytes,
+        })
+    }
+
+    /// Refuses the whole push when an event doesn't fit. The client recognises
+    /// the code and syncs with no events, which always works: what other
+    /// devices logged keeps arriving, and nothing here is lost or acked.
+    fn take(&mut self, payload: &str) -> Result<(), ApiError> {
+        self.events -= 1;
+        self.payload_bytes -= payload.len() as i64;
+        if self.events < 0 || self.payload_bytes < 0 {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "too_many_events",
+                "Your account is full. New entries stay on this device.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct SyncRequest {
@@ -120,6 +194,9 @@ pub fn exchange(
     // --- 1. Push: dedup by uuid, assign server_seq -------------------------
     let first_new_seq = peek_server_seq(&tx, account_id)?;
     let mut acked = Vec::with_capacity(req.events.len());
+    // Worked out for the first new event, so a sync that only pulls or repeats
+    // itself is never refused.
+    let mut room: Option<Room> = None;
     for e in &req.events {
         validate_wire_event(e)?; // shared core validation (400 on malformed)
         let exists: bool = tx
@@ -135,6 +212,12 @@ pub fn exchange(
             // the server strips again so a non-compliant client can never
             // land a ref (docs/PHASE2.md: photos never sync in Phase 2).
             let payload = wire_payload(&e.kind, &e.payload_json);
+            if room.is_none() {
+                room = Some(Room::left(&tx, account_id)?);
+            }
+            if let Some(room) = &mut room {
+                room.take(&payload)?;
+            }
             tx.execute(
                 "INSERT INTO event (account_id, uuid, server_seq, device_id, challenge_id,
                                     logged_at_epoch, tz_offset_secs, effective_date, kind,
@@ -631,6 +714,26 @@ fn upsert_slot(
     let wins = lww_wins(stamp, existing.as_ref().map(|(t, d)| (*t, d.as_str())));
     if !wins {
         return Ok(());
+    }
+    if payload.len() > MAX_SLOT_LEN {
+        return Err(ApiError::bad_request("those settings are too long to sync"));
+    }
+    if existing.is_none() {
+        let others: i64 = tx
+            .query_row(
+                "SELECT COUNT(DISTINCT challenge_id) FROM config_slot
+                 WHERE account_id = ?1 AND challenge_id != ?2",
+                params![account_id, challenge_id],
+                |r| r.get(0),
+            )
+            .map_err(ApiError::internal)?;
+        if others >= Limits::of(tx, account_id)?.challenges {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "too_many_challenges",
+                "Your account can't hold another challenge. This one stays on this device.",
+            ));
+        }
     }
     tx.execute(
         "INSERT INTO config_slot (account_id, slot, challenge_id, updated_at_epoch, device_id,

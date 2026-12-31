@@ -68,18 +68,19 @@ All JSON, all under `/v1`, same auth and error shape as PHASE2.md.
 | Route | Auth | Does |
 |---|---|---|
 | `GET /v1/web/config` | none | `{group_pass:{enabled, price_cents, currency, free_members, max_members}, seasons:[{id, name, start_date, length_days, open}]}` |
-| `GET /v1/invites/:code` | none | `{group_name, organizer_name, member_count, season, start_date, full}`; 404 when unknown. Counts one link open. |
+| `POST /v1/invites {code}` | none | `{group_name, organizer_name, member_count, season, start_date, full}`; 404 when unknown. Counts one link open. The code is in the body because a path is written to the access log |
 | `POST /v1/auth/guest {guest_key}` | none | get-or-create the guest account for this key, returns the usual session, sets the cookie |
 | `POST /v1/auth/guest/recover` | cookie | session plus `guest_key` and `email` (or null), or 204 when there is nothing to recover |
-| `POST /v1/auth/guest/forget` | none | clears the cookie |
+| `POST /v1/auth/guest/forget` | none | clears the cookie. This and `recover` need `content-type: application/json` (415 `json_required` otherwise): a form on another site can't send it |
 | `POST /v1/account/email {email, code}` | bearer | attach a proven email to this account. 409 `identity_already_linked` leaves the code unspent, so the client can offer `/v1/auth/email/verify` with it |
-| `POST /v1/groups {name, display_name, season?, start_date?}` | bearer | as before; list, detail and join responses also carry `season`, `start_date` |
-| `POST /v1/groups/join` | bearer | response adds `status: "member" \| "waiting"` |
+| `POST /v1/account/absorb-guest {guest_key}` | bearer | moves the guest's places in groups, places in line and organizer roles to this account, then deletes the guest account. 204; 404 when the key opens nothing (also after an earlier success); 409 `same_account` or `not_a_guest` (it has its own sign-in). Days are not moved: the client does that |
+| `POST /v1/groups {name, display_name, season?, start_date?, can_wait?}` | bearer | as before; list, detail and join responses also carry `season`, `start_date` |
+| `POST /v1/groups/join {invite_code, display_name, can_wait?}` | bearer | response adds `status: "member" \| "waiting"`. Without `can_wait: true` a full group answers 409 `group_full` and nothing is stored |
 | `GET /v1/groups/:id` | member | adds `is_organizer`, `pass: {active, needed, waiting_count}` |
-| `POST /v1/groups/:id/pass/checkout` | organizer | `{url}` of a Stripe Checkout page |
+| `POST /v1/groups/:id/pass/checkout` | organizer | `{url}` of a Stripe Checkout page. While one is open for the group, that same page |
 | `POST /v1/stripe/webhook` | signature | marks the pass paid; idempotent |
 | `POST /v1/count {event, seconds?}` | none | adds one to a daily total. Fixed list of names, no identifier stored or logged |
-| `POST /v1/sync` | bearer | accepts optional `replace_challenge_id`: starting a new challenge on purpose replaces the account's active one |
+| `POST /v1/sync` | bearer | accepts optional `replace_challenge_id`: starting a new challenge on purpose replaces the account's active one. 409 `too_many_events` or `too_many_challenges` at the limits below |
 
 - **Guest keys** are 32 random bytes, base64url, stored hashed. The cookie is
   `drome_guest`, `HttpOnly; Secure; SameSite=Strict; Path=/v1/auth/guest; Max-Age=34560000`.
@@ -95,7 +96,23 @@ All JSON, all under `/v1`, same auth and error shape as PHASE2.md.
   in a separate `waiting` list of `GET /v1/groups`, so an older app never lists a group it cannot
   open. If the organizer leaves, the longest-standing member takes over. The webhook works
   whenever its secret is set, so payments under way still count. Payment rows (Stripe ids, group
-  id, amount; no account) outlive a deleted group.
+  id, amount; no account) outlive a deleted group. Money that bought nothing (a second payment,
+  or one for a group deleted meanwhile) is logged as `REFUND NEEDED`, and `drome-server stats`
+  shows how many are left to refund. Refunding is done by hand in Stripe.
+- **`can_wait: true`** says the app can show someone waiting. The iPhone and Android apps don't
+  send it: they take any success for "you're in". So they are told a full group is full, and
+  groups they make never need a pass.
+- **What an account may hold:** a guest 8,000 events, 2 MB of event payloads and 20 challenges;
+  any other account 20,000 events, 8 MB and 50. A full 75 days is about 3,000 events. A push that
+  doesn't fit is refused whole: nothing is stored or acked. The client then sends `events: []`,
+  which always works and still pulls. `config: {}` does the same for `too_many_challenges`.
+  Export never involves the server.
+- **Sessions:** an account keeps its newest 20; expired ones are deleted.
+- **If both accounts are in a group** when a guest is absorbed, the account that stays keeps its
+  own name and member handle there, and takes the better place: a seat over a place in line, the
+  earlier of two, and the organizer role.
+- **Rolling back** to a server from before the browser app and forward again is safe with people
+  waiting. Whoever the older one let in, or deleted, is taken off the line.
 - **Season groups** always start on the season's date.
 - **Codes to branch on, not the status alone:** 401 `bad_code` and `recent_auth_required` do not
   mean the session has ended.

@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS session (
 );
 
 CREATE INDEX IF NOT EXISTS idx_session_account ON session (account_id);
+CREATE INDEX IF NOT EXISTS idx_session_expiry ON session (expires_at_epoch);
 
 CREATE TABLE IF NOT EXISTS event (
     account_id INTEGER NOT NULL REFERENCES account(id),
@@ -117,7 +118,9 @@ CREATE INDEX IF NOT EXISTS idx_membership_group ON membership (group_id);
 -- join order in which seats are given out.
 CREATE TABLE IF NOT EXISTS group_waiting (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_id INTEGER NOT NULL REFERENCES account(id),
+    -- CASCADE for the sake of a rollback: the version before this table deletes
+    -- accounts without knowing that it exists.
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
     group_id TEXT NOT NULL,
     joined_at_epoch INTEGER NOT NULL,
     display_name TEXT NOT NULL,
@@ -126,18 +129,24 @@ CREATE TABLE IF NOT EXISTS group_waiting (
 
 CREATE INDEX IF NOT EXISTS idx_group_waiting_group ON group_waiting (group_id, id);
 
--- Checkout pages opened for a group, so a payment is judged against the price
--- it was offered at even if the price has changed since.
+-- Checkout pages opened for a group: an open one is handed out again, and a
+-- payment is judged against the price it was offered at even if the price has
+-- changed since.
 CREATE TABLE IF NOT EXISTS group_pass_checkout (
     session_id TEXT PRIMARY KEY,
     group_id TEXT NOT NULL,
     amount_cents INTEGER NOT NULL,
     currency TEXT NOT NULL,
-    created_at_epoch INTEGER NOT NULL
+    created_at_epoch INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    -- Moved forward when Stripe says the page is no use any more.
+    expires_at_epoch INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_group_pass_checkout_group ON group_pass_checkout (group_id);
+
 -- Payments received. No account, name or email. A refund is only noted here;
--- it never changes the group.
+-- it never changes the group. needs_refund marks money that bought nothing.
 CREATE TABLE IF NOT EXISTS group_pass_payment (
     session_id TEXT PRIMARY KEY,
     group_id TEXT NOT NULL,
@@ -146,7 +155,8 @@ CREATE TABLE IF NOT EXISTS group_pass_payment (
     currency TEXT NOT NULL,
     paid_at_epoch INTEGER NOT NULL,
     refunded_at_epoch INTEGER,
-    refunded_cents INTEGER
+    refunded_cents INTEGER,
+    needs_refund INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_group_pass_payment_intent

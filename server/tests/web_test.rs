@@ -80,7 +80,7 @@ async fn create_group(app: &Router, token: &str) -> (String, String) {
         app,
         "/v1/groups",
         Some(token),
-        json!({ "name": "Oasis", "display_name": "Org" }),
+        json!({ "name": "Oasis", "display_name": "Org", "can_wait": true }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "create failed: {body}");
@@ -95,11 +95,16 @@ async fn join(app: &Router, token: &str, code: &str, name: &str) -> Value {
         app,
         "/v1/groups/join",
         Some(token),
-        json!({ "invite_code": code, "display_name": name }),
+        json!({ "invite_code": code, "display_name": name, "can_wait": true }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "nobody is refused: {body}");
     body
+}
+
+/// What the invite page asks for.
+async fn open_invite(app: &Router, code: &str) -> (StatusCode, Value) {
+    post(app, "/v1/invites", None, json!({ "code": code })).await
 }
 
 async fn member_names(app: &Router, token: &str, group: &str) -> Vec<String> {
@@ -151,6 +156,7 @@ struct PassServer {
     srv: TestServer,
     app: Router,
     stripe: Arc<FakeCheckout>,
+    clock: Arc<AtomicI64>,
 }
 
 impl PassServer {
@@ -159,16 +165,23 @@ impl PassServer {
     }
 
     fn with_provider(provider: FakeCheckout) -> Self {
-        let srv = common::test_server_with_clock(true, NOW);
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let srv = test_server_email(true, reads(&clock), Arc::new(RecordingSender::default()));
         let stripe = Arc::new(provider);
         let app = build_router(srv.state.clone().with_group_pass(pass(&stripe, 1_900)));
-        Self { srv, app, stripe }
+        Self {
+            srv,
+            app,
+            stripe,
+            clock,
+        }
     }
 
     /// Delivers a webhook event signed the way Stripe signs.
     async fn deliver(&self, event: &Value) -> (StatusCode, Value) {
         let body = event.to_string();
-        let signature = format!("t={NOW},v1={}", sign(&body, NOW));
+        let now = self.clock.load(Ordering::SeqCst);
+        let signature = format!("t={now},v1={}", sign(&body, now));
         deliver_raw(&self.app, &signature, body).await
     }
 
@@ -185,6 +198,12 @@ impl PassServer {
         let url = body["url"].as_str().unwrap();
         url.rsplit('/').next().unwrap().to_owned()
     }
+}
+
+/// A server clock the test can move.
+fn reads(clock: &Arc<AtomicI64>) -> Clock {
+    let clock = clock.clone();
+    Arc::new(move || clock.load(Ordering::SeqCst))
 }
 
 fn pass(stripe: &Arc<FakeCheckout>, price_cents: i64) -> GroupPass {
@@ -373,6 +392,69 @@ async fn the_cookie_brings_the_account_back_and_can_be_forgotten() {
     );
 }
 
+/// The cookie comes along by itself, so the content type has to prove that a
+/// script of ours sent the request: a form on another site can't send JSON.
+#[tokio::test]
+async fn cookie_routes_take_json_only() {
+    let srv = test_server(true);
+    guest(&srv.app, 1).await;
+    let send = |route: &str, content_type: Option<&str>| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/auth/guest/{route}"))
+            .header("cookie", format!("drome_guest={:0>43}", 1));
+        if let Some(value) = content_type {
+            request = request.header("content-type", value);
+        }
+        full_response(&srv.app, request.body(Body::from("{}")).unwrap())
+    };
+    for route in ["forget", "recover"] {
+        for refused in [
+            None,
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=application/json"),
+            Some("text/plain; application/json"),
+        ] {
+            let (status, headers, body) = send(route, refused).await;
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{refused:?}");
+            assert_eq!(body["error"], "json_required");
+            assert!(headers.get(header::SET_COOKIE).is_none());
+        }
+    }
+    assert_eq!(scalar(&srv, "SELECT COUNT(*) FROM session"), 1);
+    let (status, _, _) = send("recover", Some("application/json; charset=utf-8")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send("forget", Some("Application/JSON")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn old_sessions_are_cleared_away() {
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let srv = test_server_email(true, reads(&clock), Arc::new(RecordingSender::default()));
+    let bystander = guest(&srv.app, 2).await;
+    let mut tokens = Vec::new();
+    for _ in 0..25 {
+        clock.fetch_add(1, Ordering::SeqCst);
+        tokens.push(guest(&srv.app, 1).await);
+    }
+    let works = |token: String| {
+        let app = srv.app.clone();
+        async move { get(&app, "/v1/entitlement", Some(&token)).await.0 == StatusCode::OK }
+    };
+    assert!(!works(tokens[4].clone()).await, "past the newest twenty");
+    assert!(works(tokens[5].clone()).await);
+    assert!(works(tokens[24].clone()).await);
+    assert!(works(bystander).await, "counted per account");
+    assert_eq!(scalar(&srv, "SELECT COUNT(*) FROM session"), 21);
+
+    // Thirty days on, everything has expired and the next sign-in sweeps up.
+    clock.fetch_add(31 * 86_400, Ordering::SeqCst);
+    let token = guest(&srv.app, 3).await;
+    assert!(works(token).await);
+    assert_eq!(scalar(&srv, "SELECT COUNT(*) FROM session"), 1);
+}
+
 #[tokio::test]
 async fn only_the_insecure_flag_drops_secure_from_the_cookie() {
     let srv = test_server(true);
@@ -469,12 +551,8 @@ impl EmailServer {
     fn new() -> Self {
         let clock = Arc::new(AtomicI64::new(NOW));
         let mail = Arc::new(RecordingSender::default());
-        let read: Clock = {
-            let clock = clock.clone();
-            Arc::new(move || clock.load(Ordering::SeqCst))
-        };
         Self {
-            srv: test_server_email(true, read, mail.clone()),
+            srv: test_server_email(true, reads(&clock), mail.clone()),
             mail,
             clock,
         }
@@ -691,7 +769,7 @@ async fn groups_carry_their_season_and_start_date() {
             .iter()
             .find(|g| g["id"] == id)
             .unwrap();
-        let (_, invite) = get(&app, &format!("/v1/invites/{code}"), None).await;
+        let (_, invite) = open_invite(&app, code).await;
         let joined = join(&app, &token, code, "Org").await;
         for response in [&created, &detail, listed, &invite, &joined] {
             assert_eq!(response["season"], season, "{response}");
@@ -727,12 +805,7 @@ async fn an_invite_shows_exactly_the_documented_fields() {
     let friend = guest(&srv.app, 2).await;
     join(&srv.app, &friend, &code, "Friend").await;
 
-    let (status, body) = get(
-        &srv.app,
-        &format!("/v1/invites/{}", code.to_lowercase()),
-        None,
-    )
-    .await;
+    let (status, body) = open_invite(&srv.app, &code.to_lowercase()).await;
     assert_eq!(status, StatusCode::OK);
     // Whole-body equality: a new field here has to be a decision.
     assert_eq!(
@@ -748,7 +821,10 @@ async fn an_invite_shows_exactly_the_documented_fields() {
     );
     assert_eq!(counted(&srv, "link_open"), 1);
 
-    let (status, _) = get(&srv.app, "/v1/invites/ZZZZZZZZ", None).await;
+    let (status, _) = open_invite(&srv.app, "ZZZZZZZZ").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A code in a path would end up in the web server's access log.
+    let (status, _) = get(&srv.app, &format!("/v1/invites/{code}"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(counted(&srv, "link_open"), 1, "unknown codes don't count");
 }
@@ -758,11 +834,13 @@ async fn public_routes_are_limited_per_address() {
     let srv = common::test_server_with_clock(true, NOW);
     let request = |ip: &str| {
         Request::builder()
-            .uri("/v1/invites/ZZZZZZZZ")
+            .method("POST")
+            .uri("/v1/invites")
+            .header("content-type", "application/json")
             .extension(axum::extract::ConnectInfo(
                 format!("{ip}:1").parse::<std::net::SocketAddr>().unwrap(),
             ))
-            .body(Body::empty())
+            .body(Body::from(r#"{"code":"ZZZZZZZZ"}"#))
             .unwrap()
     };
     let mut refused_after = None;
@@ -805,7 +883,7 @@ async fn the_sixth_person_waits_and_learns_nothing_about_the_group() {
         let body = join(&p.app, &token, &code, &format!("M{n}")).await;
         assert_eq!(body["status"], "member");
     }
-    let (_, invite) = get(&p.app, &format!("/v1/invites/{code}"), None).await;
+    let (_, invite) = open_invite(&p.app, &code).await;
     assert_eq!(invite["full"], json!(true));
 
     let sixth = guest(&p.app, 5).await;
@@ -861,7 +939,7 @@ async fn the_sixth_person_waits_and_learns_nothing_about_the_group() {
     let member = guest(&p.app, 1).await;
     let (_, detail) = get(&p.app, &format!("/v1/groups/{group}"), Some(&member)).await;
     assert_eq!(detail["is_organizer"], json!(false));
-    let (_, invite) = get(&p.app, &format!("/v1/invites/{code}"), None).await;
+    let (_, invite) = open_invite(&p.app, &code).await;
     assert_eq!(invite["member_count"], json!(5));
 
     // Joining again is a rename, not a second place in line or a second join.
@@ -957,9 +1035,7 @@ async fn only_the_organizer_of_a_group_that_needs_it_can_open_checkout() {
     let (status, body) = post(&p.app, &uri, Some(&organizer), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({ "url": "https://checkout.example/cs_test_1" }));
-    post(&p.app, &uri, Some(&organizer), Value::Null).await;
     let requests = p.stripe.requests.lock().unwrap().clone();
-    assert_eq!(requests[0], requests[1], "a double tap opens one page");
     let req = &requests[0];
     assert_eq!(
         req.success_url,
@@ -1000,6 +1076,67 @@ async fn a_failed_checkout_is_a_clean_error() {
     let uri = format!("/v1/groups/{group}/pass/checkout");
     let (status, _) = post(&p.app, &uri, Some(&organizer), Value::Null).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+/// Today's iPhone and Android apps take any 200 for "you're in".
+#[tokio::test]
+async fn an_app_that_cannot_show_waiting_is_told_the_group_is_full() {
+    let p = PassServer::new();
+    let (_, _, code) = crowded_group(&p).await;
+    let waiting = "SELECT COUNT(*) FROM group_waiting";
+    let (line, joins) = (scalar(&p.srv, waiting), counted(&p.srv, "join"));
+    let old_join = |token: String, code: String| {
+        let app = p.app.clone();
+        async move {
+            let body = json!({ "invite_code": code, "display_name": "Old app" });
+            post(&app, "/v1/groups/join", Some(&token), body).await
+        }
+    };
+
+    let newcomer = guest(&p.app, 20).await;
+    let (status, body) = old_join(newcomer.clone(), code.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "group_full");
+    // The apps show the message as it is.
+    let message = body["message"].as_str().unwrap();
+    assert!(message.starts_with("This group is full right now."));
+    assert_eq!(scalar(&p.srv, waiting), line, "not put in line unawares");
+    assert_eq!(counted(&p.srv, "join"), joins);
+
+    // Someone in line from the browser keeps their place.
+    let seventh = guest(&p.app, 6).await;
+    let (status, _) = old_join(seventh, code.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(scalar(&p.srv, waiting), line);
+    assert_eq!(
+        scalar(
+            &p.srv,
+            "SELECT COUNT(*) FROM group_waiting WHERE display_name = 'Old app'"
+        ),
+        0
+    );
+    // A member who types the code again is still just a member.
+    let member = guest(&p.app, 1).await;
+    let (status, body) = old_join(member, code).await;
+    assert_eq!(
+        (status, &body["status"]),
+        (StatusCode::OK, &json!("member"))
+    );
+
+    // A group made by such an app never needs a pass.
+    let (_, group) = post(
+        &p.app,
+        "/v1/groups",
+        Some(&newcomer),
+        json!({ "name": "Old", "display_name": "Org" }),
+    )
+    .await;
+    let code = group["invite_code"].as_str().unwrap();
+    for n in 21..28 {
+        let token = guest(&p.app, n).await;
+        let (status, body) = old_join(token, code.to_owned()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 }
 
 /// Fills a group past its free seats. Returns (organizer, group, code).
@@ -1068,6 +1205,102 @@ async fn a_payment_admits_everyone_waiting_in_order_and_for_good() {
     let (_, detail) = get(&p.app, &format!("/v1/groups/{group}"), Some(&organizer)).await;
     assert_eq!(detail["pass"]["active"], json!(true));
     assert_eq!(detail["members"].as_array().unwrap().len(), 9);
+}
+
+#[tokio::test]
+async fn an_open_payment_page_is_handed_out_again() {
+    let p = PassServer::new();
+    let (organizer, group, _) = crowded_group(&p).await;
+    let first = p.open_checkout(&organizer, &group).await;
+    let expires = p.stripe.requests.lock().unwrap()[0].expires_at_epoch;
+
+    // Until its last second, also at a new price: the offer stands.
+    p.clock.store(expires - 1, Ordering::SeqCst);
+    let app = build_router(p.srv.state.clone().with_group_pass(pass(&p.stripe, 2_900)));
+    let uri = format!("/v1/groups/{group}/pass/checkout");
+    let (_, body) = post(&app, &uri, Some(&organizer), Value::Null).await;
+    assert_eq!(
+        body,
+        json!({ "url": format!("https://checkout.example/{first}") })
+    );
+    assert_eq!(p.stripe.requests.lock().unwrap().len(), 1);
+
+    p.clock.store(expires, Ordering::SeqCst);
+    let second = p.open_checkout(&organizer, &group).await;
+    assert_ne!(first, second);
+
+    // A page Stripe calls dead is not handed out again, and the new one is not
+    // the same request, which Stripe would answer with the dead page.
+    for (n, kind) in ["expired", "async_payment_failed"].into_iter().enumerate() {
+        let open = p.open_checkout(&organizer, &group).await;
+        let (status, _) = p
+            .deliver(&json!({
+                "id": format!("evt_dead_{n}"),
+                "type": format!("checkout.session.{kind}"),
+                "data": { "object": { "id": open } },
+            }))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(p.open_checkout(&organizer, &group).await, open, "{kind}");
+    }
+    let requests = p.stripe.requests.lock().unwrap();
+    let mut keys: Vec<_> = requests.iter().map(|r| &r.idempotency_key).collect();
+    keys.dedup();
+    assert_eq!(keys.len(), 4);
+}
+
+#[tokio::test]
+async fn a_payment_that_buys_nothing_is_marked_for_a_refund() {
+    let p = PassServer::new();
+    let (organizer, group, _) = crowded_group(&p).await;
+    let first = p.open_checkout(&organizer, &group).await;
+    p.clock.fetch_add(2 * 3_600, Ordering::SeqCst);
+    let second = p.open_checkout(&organizer, &group).await;
+    let to_refund = |p: &PassServer| {
+        let report = stats::report(&p.srv.state.db.lock().unwrap(), NOW).unwrap();
+        let line = report
+            .lines()
+            .find(|l| l.starts_with("Payments to refund in Stripe:"))
+            .unwrap_or_else(|| panic!("no refund line in:\n{report}"));
+        line.rsplit(' ').next().unwrap().parse::<i64>().unwrap()
+    };
+
+    p.deliver(&paid_event("evt_1", &first, &group)).await;
+    assert_eq!(to_refund(&p), 0);
+    let mut again = paid_event("evt_2", &second, &group);
+    again["data"]["object"]["payment_intent"] = json!("pi_test_2");
+    let (status, _) = p.deliver(&again).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(to_refund(&p), 1);
+    // Hearing of either one again changes nothing.
+    again["id"] = json!("evt_3");
+    p.deliver(&again).await;
+    p.deliver(&paid_event("evt_4", &first, &group)).await;
+    assert_eq!(to_refund(&p), 1);
+
+    // Paid for a group that was deleted meanwhile.
+    let other = guest(&p.app, 30).await;
+    let (gone, _) = create_group(&p.app, &other).await;
+    let session = p.open_checkout(&other, &gone).await;
+    post(
+        &p.app,
+        &format!("/v1/groups/{gone}/leave"),
+        Some(&other),
+        Value::Null,
+    )
+    .await;
+    let mut late = paid_event("evt_5", &session, &gone);
+    late["data"]["object"]["payment_intent"] = json!("pi_test_3");
+    p.deliver(&late).await;
+    assert_eq!(to_refund(&p), 2);
+
+    let refund = json!({
+        "id": "evt_6",
+        "type": "charge.refunded",
+        "data": { "object": { "payment_intent": "pi_test_2", "amount_refunded": 1900 } },
+    });
+    p.deliver(&refund).await;
+    assert_eq!(to_refund(&p), 1);
 }
 
 #[tokio::test]
@@ -1202,6 +1435,98 @@ async fn switching_the_pass_off_lets_everyone_in_and_still_honours_payments() {
     assert_eq!(detail["pass"]["active"], json!(true));
 }
 
+/// The version before the line existed runs for a while after a rollback.
+#[tokio::test]
+async fn a_rollback_and_back_leaves_the_line_working() {
+    let p = PassServer::new();
+    let (organizer, group, _) = crowded_group(&p).await; // In line: M5, M6, M7.
+    {
+        // That version lets M6 in, and deletes M5's account and an empty group,
+        // without a look at the line.
+        let conn = p.srv.state.db.lock().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE named AS SELECT display_name, account_id FROM group_waiting;
+             INSERT INTO membership (account_id, group_id, joined_at_epoch, display_name,
+                                     member_handle)
+                 SELECT account_id, '{group}', {NOW}, 'M6 again', 'h6' FROM named
+                 WHERE display_name = 'M6';
+             DELETE FROM session
+                 WHERE account_id = (SELECT account_id FROM named WHERE display_name = 'M5');
+             DELETE FROM account_identity
+                 WHERE account_id = (SELECT account_id FROM named WHERE display_name = 'M5');
+             DELETE FROM account
+                 WHERE id = (SELECT account_id FROM named WHERE display_name = 'M5');
+             INSERT INTO group_waiting (account_id, group_id, joined_at_epoch, display_name)
+                 SELECT account_id, 'gone', {NOW}, 'M7' FROM named WHERE display_name = 'M7';"
+        ))
+        .expect("an account in line can be deleted");
+    }
+    // Startup, then the payment.
+    let pass = pass(&p.stripe, 1_900);
+    groups::admit_all_waiting(&mut p.srv.state.db.lock().unwrap(), &pass).unwrap();
+    assert_eq!(scalar(&p.srv, "SELECT COUNT(*) FROM group_waiting"), 1);
+    let session = p.open_checkout(&organizer, &group).await;
+    let (status, _) = p.deliver(&paid_event("evt_1", &session, &group)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        member_names(&p.app, &organizer, &group).await,
+        ["Org", "M1", "M2", "M3", "M4", "M6 again", "M7"]
+    );
+    assert_eq!(scalar(&p.srv, "SELECT COUNT(*) FROM group_waiting"), 0);
+}
+
+/// One group that can't be settled must neither hold up the others nor keep
+/// the whole server down.
+#[tokio::test]
+async fn the_server_starts_even_when_settling_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let conn = db::open(path.to_str().unwrap()).unwrap();
+    conn.execute_batch(
+        "INSERT INTO account (id, apple_sub, created_at_epoch) VALUES (1, 'a', 0), (2, 'b', 0);
+         INSERT INTO groups (id, name, invite_code, created_by_account, created_at_epoch)
+             VALUES ('bad', 'Bad', 'AAAAAAAA', 1, 0), ('good', 'Good', 'BBBBBBBB', 1, 0);
+         INSERT INTO membership VALUES (1, 'bad', 0, 'A', 'h1'), (1, 'good', 0, 'A', 'h2');
+         INSERT INTO group_waiting (account_id, group_id, joined_at_epoch, display_name)
+             VALUES (2, 'bad', 0, 'B'), (2, 'good', 0, 'B');
+         CREATE TRIGGER broken BEFORE INSERT ON membership WHEN NEW.group_id = 'bad'
+             BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_drome-server"))
+        .env_clear()
+        .env("DROME_DB", &path)
+        .env("DROME_BIND", format!("127.0.0.1:{port}"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut up = false;
+    for _ in 0..200 {
+        up = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        if up || server.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(up, "the server must be reachable");
+    let members = |group: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM membership WHERE group_id = ?1",
+            [group],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((members("bad"), members("good")), (1, 2));
+}
+
 #[tokio::test]
 async fn a_group_stops_at_the_hard_cap_and_still_refuses_nobody() {
     let srv = test_server(true);
@@ -1225,7 +1550,7 @@ async fn a_group_stops_at_the_hard_cap_and_still_refuses_nobody() {
     );
     let next = guest(&srv.app, 2).await;
     assert_eq!(join(&srv.app, &next, &code, "B").await["status"], "waiting");
-    let (_, invite) = get(&srv.app, &format!("/v1/invites/{code}"), None).await;
+    let (_, invite) = open_invite(&srv.app, &code).await;
     assert_eq!(invite["full"], json!(true));
     assert_eq!(invite["member_count"], json!(100));
 }
@@ -1466,4 +1791,398 @@ async fn a_friend_without_a_log_yet_is_on_their_own_day() {
 
     let (_, body) = get(&srv.app, &format!("/v1/groups/{group}"), Some(&token)).await;
     assert_eq!(body["members"][0]["day_index"], json!(1));
+}
+
+// --- limits ----------------------------------------------------------------
+
+/// A sync body with `count` new water events for challenge `c`.
+fn push(device: &str, prefix: &str, count: usize) -> Value {
+    let events: Vec<Value> = (0..count)
+        .map(|n| {
+            json!({
+                "uuid": format!("{prefix}-{n}"),
+                "challenge_id": "c",
+                "logged_at_epoch": NOW,
+                "tz_offset_secs": 0,
+                "effective_date": null,
+                "kind": "water_add",
+                "payload_json": r#"{"ml":250}"#,
+                "schema_version": 2,
+            })
+        })
+        .collect();
+    json!({ "device_id": device, "last_server_seq": 0, "events": events, "config": {} })
+}
+
+fn config(challenge_id: &str, stamp: i64, active: bool, diet: &str) -> Value {
+    json!({ "challenge": {
+        "updated_at_epoch": stamp,
+        "device_id": "d",
+        "challenge": {
+            "id": challenge_id,
+            "created_at": { "epoch_secs": NOW, "tz_offset_secs": 0 },
+            "ruleset": "flexible",
+            "start_date": "2027-01-15",
+            "length_days": 75,
+            "day_cutoff_minutes": 240,
+            "waking_start_minutes": 420,
+            "waking_end_minutes": 1320,
+            "initial_water_goal_ml": 3785,
+            "diet_description": diet,
+            "current_book": null,
+            "active": active,
+        },
+    } })
+}
+
+/// Fills the only account up to `total` stored events.
+fn fill_events(srv: &TestServer, total: i64, payload: &str) {
+    let conn = srv.state.db.lock().unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO event SELECT 1, 'fill-' || (a.next_server_seq + i), a.next_server_seq + i, 'x', 'c', ?2, 0, NULL,
+                                  'water_add', ?3, 2
+         FROM n, account a WHERE i <= ?1 - (SELECT COUNT(*) FROM event)",
+        rusqlite::params![total, NOW, payload],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE account SET next_server_seq = 1 + (SELECT MAX(server_seq) FROM event)",
+        [],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_full_account_takes_no_more_events_but_still_syncs() {
+    let s = EmailServer::new();
+    let app = &s.srv.app;
+    let token = guest(app, 1).await;
+    let send = |body: Value| post(app, "/v1/sync", Some(&token), body);
+    let stored = || scalar(&s.srv, "SELECT COUNT(*) FROM event");
+    let mut first = push("phone", "a", 2);
+    first["config"] = config("c", NOW, true, "");
+    assert_eq!(send(first.clone()).await.0, StatusCode::OK);
+    fill_events(&s.srv, 7_999, r#"{"ml":1}"#);
+
+    // All or nothing, so the client knows exactly what is still its own.
+    let (status, body) = send(push("phone", "b", 2)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "too_many_events");
+    assert_eq!(stored(), 7_999);
+    assert_eq!(send(push("phone", "b", 1)).await.0, StatusCode::OK);
+    assert_eq!(send(push("phone", "c", 1)).await.0, StatusCode::CONFLICT);
+
+    // Full, and yet: repeats are acked, days arrive, settings can change.
+    let (status, body) = send(first).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["acked_uuids"], json!(["a-0", "a-1"]));
+    let mut pull = push("laptop", "", 0);
+    pull["config"] = config("c", NOW + 1, true, "No sugar");
+    let (status, body) = send(pull).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["events"].as_array().unwrap().len(), 500);
+    assert_eq!(
+        body["config"]["challenge"]["challenge"]["diet_description"],
+        json!("No sugar")
+    );
+
+    // An account with an email holds more.
+    let code = s.code("full@example.com").await;
+    let (status, _) = s.attach(&token, "full@example.com", &code).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(send(push("phone", "c", 1)).await.0, StatusCode::OK);
+    fill_events(&s.srv, 19_999, r#"{"ml":1}"#);
+    assert_eq!(send(push("phone", "d", 1)).await.0, StatusCode::OK);
+    let (status, body) = send(push("phone", "e", 1)).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("too_many_events"))
+    );
+    assert_eq!(stored(), 20_000);
+}
+
+#[tokio::test]
+async fn long_notes_and_endless_challenges_have_a_limit_too() {
+    let srv = common::test_server_with_clock(true, NOW);
+    let token = guest(&srv.app, 1).await;
+    let send = |body: Value| post(&srv.app, "/v1/sync", Some(&token), body);
+    let with = |config: Value| {
+        let mut body = push("phone", "", 0);
+        body["config"] = config;
+        body
+    };
+    assert_eq!(
+        send(with(config("c", NOW, true, ""))).await.0,
+        StatusCode::OK
+    );
+
+    // Two million bytes of payload, in few events.
+    fill_events(&srv, 499, &"x".repeat(4_000));
+    assert_eq!(send(push("phone", "a", 1)).await.0, StatusCode::OK);
+    fill_events(&srv, 501, &"x".repeat(4_000));
+    let (status, body) = send(push("phone", "b", 1)).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("too_many_events"))
+    );
+
+    for n in 1..20 {
+        let (status, body) = send(with(config(&format!("old-{n}"), NOW, false, ""))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = send(with(config("one-more", NOW, false, ""))).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("too_many_challenges"))
+    );
+    // The ones on file still change, and pulling still works.
+    for body in [
+        with(config("c", NOW + 1, true, "Vegan")),
+        push("tablet", "", 0),
+    ] {
+        assert_eq!(send(body).await.0, StatusCode::OK);
+    }
+    let (status, _) = send(with(config("c", NOW + 2, true, &"x".repeat(33_000)))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Reading a group must not read every member's events every time, and what is
+/// remembered must never be out of date.
+#[tokio::test]
+async fn a_members_day_is_remembered_until_something_changes() {
+    let clock = Arc::new(AtomicI64::new(at("2026-07-04", 12, 0).epoch_secs));
+    let srv = test_server_email(true, reads(&clock), Arc::new(RecordingSender::default()));
+    let token = guest(&srv.app, 1).await;
+    let (group, _) = create_group(&srv.app, &token).await;
+    let me = || async {
+        let (_, body) = get(&srv.app, &format!("/v1/groups/{group}"), Some(&token)).await;
+        body["members"][0].clone()
+    };
+    assert_eq!(me().await["is_active"], json!(false));
+
+    let client = new_client();
+    client
+        .store
+        .create_challenge(challenge_cfg("2026-07-04", at("2026-07-04", 9, 0)))
+        .expect("start");
+    sync(&srv.app, &token, &client.store).await;
+    let day = me().await;
+    assert_eq!(day["day_index"], json!(1));
+    assert_eq!(day["tasks"]["reading"], json!(false));
+
+    // A new log shows at once.
+    let read = |hour, minute| {
+        client
+            .store
+            .log_reading("Book".into(), 10, at("2026-07-04", hour, minute), None)
+            .expect("read")
+    };
+    read(11, 0);
+    sync(&srv.app, &token, &client.store).await;
+    assert_eq!(me().await["tasks"]["reading"], json!(true));
+
+    // Nothing has changed as far as the account says, so nothing is read:
+    // taking the events away underneath goes unnoticed.
+    {
+        let conn = srv.state.db.lock().unwrap();
+        conn.execute_batch("CREATE TEMP TABLE aside AS SELECT * FROM event; DELETE FROM event;")
+            .unwrap();
+    }
+    assert_eq!(me().await["tasks"]["reading"], json!(true), "remembered");
+    {
+        let conn = srv.state.db.lock().unwrap();
+        conn.execute_batch("INSERT INTO event SELECT * FROM aside")
+            .unwrap();
+    }
+
+    // The day turns at the cutoff, four in the morning where they are.
+    clock.store(at("2026-07-05", 3, 59).epoch_secs + 59, Ordering::SeqCst);
+    assert_eq!(me().await["day_index"], json!(1));
+    clock.fetch_add(1, Ordering::SeqCst);
+    let day = me().await;
+    assert_eq!(day["day_index"], json!(2));
+    assert_eq!(day["tasks"]["reading"], json!(false));
+
+    // Closing the day early turns it one second after it was closed.
+    let evening = at("2026-07-05", 21, 0);
+    clock.store(evening.epoch_secs, Ordering::SeqCst);
+    client
+        .store
+        .close_day("2026-07-05".into(), evening)
+        .expect("close");
+    sync(&srv.app, &token, &client.store).await;
+    assert_eq!(me().await["day_index"], json!(2));
+    clock.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(me().await["day_index"], json!(3));
+
+    // A new cutoff counts from when it was set, also when read before then.
+    let morning = at("2026-07-06", 9, 0);
+    client.store.set_day_cutoff(0, morning).expect("cutoff");
+    clock.store(morning.epoch_secs - 60, Ordering::SeqCst);
+    sync(&srv.app, &token, &client.store).await;
+    assert_eq!(me().await["day_index"], json!(3));
+    clock.store(at("2026-07-06", 23, 59).epoch_secs, Ordering::SeqCst);
+    assert_eq!(me().await["day_index"], json!(3));
+    clock.fetch_add(60, Ordering::SeqCst);
+    assert_eq!(me().await["day_index"], json!(4), "midnight now");
+}
+
+// --- one person, two accounts ----------------------------------------------
+
+async fn absorb(app: &Router, token: &str, n: usize) -> (StatusCode, Value) {
+    let key = format!("{n:0>43}");
+    post(
+        app,
+        "/v1/account/absorb-guest",
+        Some(token),
+        json!({ "guest_key": key }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn signing_in_takes_the_guests_places_along() {
+    let p = PassServer::new();
+    let app = &p.app;
+    let (kept, old_guest) = (guest(app, 50).await, guest(app, 51).await);
+    let friend = guest(app, 52).await;
+
+    // A group the guest runs, with the kept account in it as well.
+    let (both, both_code) = create_group(app, &old_guest).await;
+    p.clock.fetch_add(10, Ordering::SeqCst);
+    join(app, &friend, &both_code, "Friend").await;
+    p.clock.fetch_add(10, Ordering::SeqCst);
+    join(app, &kept, &both_code, "Kept").await;
+    // Two groups only one of them is in.
+    let (theirs, code) = create_group(app, &friend).await;
+    join(app, &old_guest, &code, "Guest").await;
+    let (mine, _) = create_group(app, &kept).await;
+    // A nudge waiting for the guest.
+    let (_, detail) = get(app, &format!("/v1/groups/{theirs}"), Some(&friend)).await;
+    let handle = detail["members"][1]["member_handle"].clone();
+    let nudge = json!({ "to_member_handle": handle });
+    let uri = format!("/v1/groups/{theirs}/nudge");
+    assert_eq!(
+        post(app, &uri, Some(&friend), nudge).await.0,
+        StatusCode::NO_CONTENT
+    );
+    // Days of the guest's own, which go with the account.
+    let mut days = push("phone", "a", 3);
+    days["config"] = config("c", NOW, true, "");
+    post(app, "/v1/sync", Some(&old_guest), days).await;
+    let accounts = scalar(&p.srv, "SELECT COUNT(*) FROM account");
+
+    let (status, body) = absorb(app, &kept, 51).await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+
+    // Once in each group: own name, the guest's better place and its role.
+    assert_eq!(member_names(app, &friend, &both).await, ["Kept", "Friend"]);
+    let (_, detail) = get(app, &format!("/v1/groups/{both}"), Some(&kept)).await;
+    assert_eq!(detail["is_organizer"], json!(true));
+    assert_eq!(member_names(app, &kept, &theirs).await, ["Org", "Guest"]);
+    assert_eq!(member_names(app, &kept, &mine).await, ["Org"]);
+    let (_, detail) = get(app, &format!("/v1/groups/{theirs}"), Some(&kept)).await;
+    assert_eq!(detail["members"][1]["member_handle"], handle);
+    assert_eq!(detail["is_organizer"], json!(false));
+    let (_, nudges) = get(app, "/v1/nudges", Some(&kept)).await;
+    assert_eq!(nudges["nudges"].as_array().unwrap().len(), 1);
+
+    // The guest account is gone for good.
+    let (status, _) = get(app, "/v1/groups", Some(&old_guest)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(scalar(&p.srv, "SELECT COUNT(*) FROM account"), accounts - 1);
+    assert_eq!(scalar(&p.srv, "SELECT COUNT(*) FROM event"), 0);
+    // So a second try finds nothing, which the client takes for done.
+    let (status, _) = absorb(app, &kept, 51).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_place_in_line_moves_along_too() {
+    let p = PassServer::new();
+    let app = &p.app;
+    let mut tokens = Vec::new();
+    for n in 0..12 {
+        tokens.push(guest(app, n).await);
+    }
+    let names = |sql: &str| -> Vec<String> {
+        let conn = p.srv.state.db.lock().unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let line = |group: &str| {
+        names(&format!(
+            "SELECT display_name FROM group_waiting WHERE group_id = '{group}' ORDER BY id"
+        ))
+    };
+    /// Groups of twelve joiners: five in, the rest in line, in this order.
+    async fn fill(app: &Router, tokens: &[String], order: &[usize]) -> String {
+        let (group, code) = create_group(app, &tokens[order[0]]).await;
+        for n in &order[1..] {
+            join(app, &tokens[*n], &code, &format!("M{n}")).await;
+        }
+        group
+    }
+    // Guest 11 is kept, guest 10 is absorbed.
+    let earlier = fill(app, &tokens, &[0, 1, 2, 3, 4, 10, 5, 11, 6]).await;
+    let later = fill(app, &tokens, &[0, 1, 2, 3, 4, 11, 5, 10, 6]).await;
+    let alone = fill(app, &tokens, &[0, 1, 2, 3, 4, 5, 10, 6]).await;
+    let seated = fill(app, &tokens, &[0, 1, 2, 3, 10, 5, 11, 6]).await;
+    let in_line = fill(app, &tokens, &[0, 1, 2, 3, 11, 5, 10, 6]).await;
+    let both_in = fill(app, &tokens, &[0, 1, 2, 10, 11, 5, 6]).await;
+
+    let (status, _) = absorb(app, &tokens[11], 10).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        line(&earlier),
+        ["M11", "M5", "M6"],
+        "the better of two places"
+    );
+    assert_eq!(line(&later), ["M11", "M5", "M6"]);
+    assert_eq!(line(&alone), ["M5", "M10", "M6"], "the place kept");
+    // A seat beats a place in line, whichever of the two had it.
+    assert_eq!(line(&seated), ["M5", "M6"]);
+    assert_eq!(line(&in_line), ["M5", "M6"]);
+    for group in [&seated, &in_line] {
+        assert_eq!(
+            member_names(app, &tokens[0], group).await,
+            ["Org", "M1", "M2", "M3", "M11"]
+        );
+    }
+    // Two seats became one, so the next in line is in.
+    assert_eq!(
+        member_names(app, &tokens[0], &both_in).await,
+        ["Org", "M1", "M2", "M11", "M5"]
+    );
+    assert_eq!(line(&both_in), ["M6"]);
+}
+
+#[tokio::test]
+async fn only_another_guest_can_be_absorbed() {
+    let s = EmailServer::new();
+    let app = &s.srv.app;
+    let kept = guest(app, 1).await;
+    let accounts = |s: &EmailServer| scalar(&s.srv, "SELECT COUNT(*) FROM account");
+
+    let (status, _) = absorb(app, &kept, 2).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a key nobody has used");
+    let (status, body) = absorb(app, &kept, 1).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("same_account"))
+    );
+    let owner = guest(app, 3).await;
+    let code = s.code("owner@example.com").await;
+    s.attach(&owner, "owner@example.com", &code).await;
+    let (status, body) = absorb(app, &kept, 3).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("not_a_guest"))
+    );
+    let key = json!({ "guest_key": format!("{:0>43}", 3) });
+    let (status, _) = post(app, "/v1/account/absorb-guest", None, key).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(accounts(&s), 2);
 }
