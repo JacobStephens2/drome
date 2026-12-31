@@ -1,0 +1,4 @@
+const t = await (await fetch('http://127.0.0.1:9229/json')).json(); const ws = new WebSocket(t[0].webSocketDebuggerUrl); await new Promise((r) => (ws.onopen = r)); let n = 0; const p = new Map(); ws.onmessage = (m) => { const d = JSON.parse(m.data); p.get(d.id)?.(d) }
+const c = (method, params) => new Promise((r) => { p.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })) })
+const proto = await c('Runtime.evaluate', { expression: "process.getBuiltinModule('http').ClientRequest.prototype" }); const q = await c('Runtime.queryObjects', { prototypeObjectId: proto.result.result.objectId })
+const o = await c('Runtime.callFunctionOn', { objectId: q.result.objects.objectId, returnByValue: true, functionDeclaration: 'function () { return this.map((r) => ({ m: r.method, path: r.path, port: r.port, done: r.res?.complete, body: r._headerSent, sock: r.socket?.destroyed })) }' }); console.log(JSON.stringify(o.result.result.value, null, 1)); process.exit(0)

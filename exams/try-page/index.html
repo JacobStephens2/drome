@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Try Drome in the browser</title>
+<meta name="claude:search" content="A working preview of the Drome habit tracker as a web app: a 75-day challenge with a day board, a camel that fills with water, groups and history. Open an invite, a half-done day or the last day in a phone frame and use it. Lists test results and what is needed before launch.">
+<style>
+:root{color-scheme:light dark;--sand:light-dark(#f3ead7,#1b1815);--deep:light-dark(#e6dcc6,#282420);--ink:light-dark(#292522,#f3ead7);--soft:light-dark(#625a50,#bcb1a0);--clay:light-dark(#c2410c,#f08a4b);--blue:light-dark(#0f7490,#36c5dc);--on:light-dark(#fff,#1b1815)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--sand);color:var(--ink);font:17px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2{line-height:1.05;letter-spacing:-.03em;font-weight:850;margin:0;text-wrap:balance}
+h1{font-size:clamp(34px,5vw,52px)}h2{font-size:30px}h3{margin:0;font-size:18px}p{margin:0;max-width:62ch}
+.top{max-width:1120px;margin:auto;padding:40px 20px 56px;display:grid;gap:40px;align-items:center}
+.say{display:grid;gap:18px}.say>p{color:var(--soft)}
+.ways{display:grid;gap:10px;max-width:440px}
+.ways button{font:inherit;text-align:left;display:grid;gap:2px;padding:13px 18px;border:2px solid var(--deep);border-radius:14px;background:var(--deep);color:var(--ink);cursor:pointer}
+.ways button span{color:var(--soft);font-size:15px}.ways button[aria-pressed=true]{border-color:var(--clay)}
+button:focus-visible,a:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+.phone{justify-self:center;width:min(100%,398px);height:min(812px,calc(100vh - 40px));min-height:600px;border:9px solid light-dark(#15120f,#4a433b);border-radius:46px;overflow:hidden;background:var(--deep);box-shadow:0 24px 60px #0004}
+iframe{width:100%;height:100%;border:0;display:block}
+.band{background:var(--deep)}.in{max-width:1120px;margin:auto;padding:52px 20px;display:grid;gap:26px}
+.grid{display:grid;gap:26px 40px;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))}
+.grid>div{display:grid;gap:5px;align-content:start}.grid p{color:var(--soft);font-size:16px}
+.grid b{font-size:40px;line-height:1;letter-spacing:-.03em;color:var(--blue)}.small{color:var(--soft);font-size:15px}
+@media(min-width:860px){.top{grid-template-columns:1fr 420px}}
+</style>
+</head>
+<body>
+<main>
+<section class="top">
+  <div class="say">
+    <h1>Drome works in the browser. Try it here.</h1>
+    <p>A friend’s link puts someone on Day 1 with a first name and one tap. No app store, no install, no account.</p>
+    <div class="ways" id="ways">
+      <button type="button" data-go="#join=CAMEL234" aria-pressed="true"><strong>Open an invite</strong><span>What a friend sees when they tap the link</span></button>
+      <button type="button" data-go="#demo" aria-pressed="false"><strong>Halfway through Day 14</strong><span>Tap Water, then drag Jerome up to pour</span></button>
+      <button type="button" data-go="#demo=75" aria-pressed="false"><strong>The last day</strong><span>Finish Day 75 and see the ending</span></button>
+      <button type="button" data-go="#new" aria-pressed="false"><strong>Start alone</strong><span>What a stranger sees at drome.day/app</span></button>
+    </div>
+    <p class="small">What you log here stays in this browser. The group is made up, and backup, email and payment are switched off on this page.</p>
+  </div>
+  <div class="phone"><iframe id="app" title="Drome" src="app.html#join=CAMEL234" allow="clipboard-write"></iframe></div>
+</section>
+<!--MORE-->
+</main>
+<script>{
+const app=document.getElementById('app'),all=[...document.querySelectorAll('[data-go]')]
+document.getElementById('ways').onclick=e=>{const b=e.target.closest('[data-go]');if(!b)return
+for(const x of all)x.setAttribute('aria-pressed',x===b)
+const f=app.cloneNode();f.src='app.html?'+Date.now()+b.dataset.go;document.getElementById('app').replaceWith(f)
+if(innerWidth<860)f.scrollIntoView({behavior:'smooth',block:'center'})}
+}</script>
+</body>
+</html>
