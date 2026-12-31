@@ -240,6 +240,28 @@ test('an update that stops half way, or is not the real thing, changes nothing',
   await b.see('Day 1 of 75')
 })
 
+test('a store that says yes and keeps nothing is replaced', async (t) => {
+  // What WebKit did after an interrupted update, in every engine.
+  const broken = `{
+    const { put } = Cache.prototype, { delete: remove } = CacheStorage.prototype
+    let lossy = true
+    Cache.prototype.put = async function (path, file) { if (!lossy || /main/.test(path)) return put.call(this, path, file) }
+    CacheStorage.prototype.delete = function (name) { lossy = false; return remove.call(this, name) }
+  }\n`
+  const b = await begin(t)
+  b.site().intercept = (req, res) => {
+    if (req.url !== '/app/sw.js') return false
+    res.writeHead(200, { 'content-type': 'text/javascript' }).end(broken + readFileSync(join(one, 'app/sw.js')))
+    return true
+  }
+  await b.open()
+  await start(b)
+  await b.ready('one')
+  await b.stop()
+  await b.open()
+  await b.see('Day 1 of 75')
+})
+
 test('files the browser has lost come back at the next opening', async (t) => {
   const b = await begin(t)
   await b.open()

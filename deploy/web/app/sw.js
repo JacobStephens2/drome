@@ -5,7 +5,7 @@
 // the file that was built (each is checked against its SHA-256). Until then the
 // version before it keeps working, so a lost connection, a sign-in page at an
 // airport or a deploy half way through can delay an update but not break one.
-const VERSION = '365617e54a'
+const VERSION = '9d21e0f9ce'
 const FILES = {
  "/app/": "ba63c514f63869d5967c5ee4897cb466dfe88872125c865a7084ebf2ca09ae7f",
  "/app/a/core-578effe9ad.bin": "578effe9ad762ad1ac24fc0fd52d09a4a9982520846592254211f80e09f6e1cf",
@@ -30,7 +30,7 @@ delete FILES[typeof DecompressionStream === 'undefined' ? CORE.gz : CORE.plain]
 
 const PAGE = '/app/'
 
-self.addEventListener('install', (event) => event.waitUntil(fill().then(() => self.skipWaiting())))
+self.addEventListener('install', (event) => event.waitUntil(fill(true).then(() => self.skipWaiting())))
 
 // Every opening asks for this. It costs one look when nothing is missing.
 self.addEventListener('message', (event) => {
@@ -38,11 +38,12 @@ self.addEventListener('message', (event) => {
 })
 
 let filling
-/** Brings whatever this version still lacks, and marks it whole. */
-const fill = () => (filling ??= fillNow().finally(() => (filling = undefined)))
+/** Brings whatever this version still lacks, and marks it whole. `installing`:
+ *  nobody relies on it yet, so its cache may be thrown away. */
+const fill = (installing = false) => (filling ??= fillNow(installing).finally(() => (filling = undefined)))
 
-async function fillNow() {
-  const cache = await caches.open(CACHE)
+async function fillNow(installing) {
+  let cache = await caches.open(CACHE)
   const kept = async () => new Set((await cache.keys()).map((request) => new URL(request.url).pathname))
   // WebKit has said yes to files saved side by side and then not had them. So:
   // one at a time, and only what can be read back counts.
@@ -56,6 +57,12 @@ async function fillNow() {
       return
     }
     if (round > 3) throw new Error(`the browser did not keep ${missing}`)
+    // A cache left by an interrupted try can refuse the same files for good.
+    if (installing && round > 1) {
+      await caches.delete(CACHE)
+      cache = await caches.open(CACHE)
+      missing = Object.keys(FILES)
+    }
     // Files in a/ carry a hash in their name: the last version's copy will do.
     for (const path of missing.filter(named)) {
       const file = await proven(path, () => caches.match(path))

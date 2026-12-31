@@ -129,6 +129,7 @@ jobs:
       - name: Site pages
         run: node --test ../tests/deploy/site.test.js
       - name: Install browsers
+        id: browsers
         run: |
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium firefox webkit
@@ -138,8 +139,10 @@ jobs:
       - name: Browser tests
         run: npm run test:browser
         env:
-          KILLS: "40" # Times each of three browsers is killed while logging.
+          KILLS: "150" # Times each of three browsers is killed while logging.
       - name: Offline and updates in Firefox
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
         run: BROWSER=firefox npm run test:browser offline
       - name: Offline and updates in WebKit
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
         run: BROWSER=webkit npm run test:browser offline
