@@ -142,7 +142,7 @@ test('opened once, it starts a challenge, logs and reopens with no connection', 
   // Nothing the server says is ever kept.
   const kept = await b.browser.eval(async () => {
     const all = []
-    for (const key of await caches.keys()) for (const r of await (await caches.open(key)).keys()) all.push(new URL(r.url).pathname)
+    for (const key of await caches.keys()) if (key !== 'days-copy') for (const r of await (await caches.open(key)).keys()) all.push(new URL(r.url).pathname)
     return all
   })
   assert.ok(kept.length > 8)
@@ -269,7 +269,7 @@ test('files the browser has lost come back at the next opening', async (t) => {
   await b.ready('one')
   const lose = () =>
     b.browser.eval(async () => {
-      const [key] = await caches.keys()
+      const key = (await caches.keys()).find((key) => key.startsWith('drome-'))
       const cache = await caches.open(key)
       const files = (await cache.keys()).filter(({ url }) => !url.endsWith('/whole') && !/main/.test(url))
       for (const file of files) await cache.delete(file)
@@ -277,10 +277,43 @@ test('files the browser has lost come back at the next opening', async (t) => {
     })
   assert.ok((await lose()) > 5)
   await b.open()
-  await b.browser.waitFor(async () => (await (await caches.open((await caches.keys())[0])).keys()).length > 12)
+  await b.browser.waitFor(async () => (await (await caches.open((await caches.keys()).find((key) => key.startsWith('drome-')))).keys()).length > 12)
   await b.stop()
   await b.open()
   await b.see('Day 1 of 75')
+})
+
+test('a browser that loses the days brings them back, with no connection', async (t) => {
+  const b = await begin(t)
+  await b.open()
+  await start(b)
+  await logDiet(b)
+  await b.ready('one')
+  await b.stop()
+  // Twice: what was put back must itself be safe.
+  for (let n = 0; n < 2; n++) {
+    // With the app still open, as when a browser closes the connection under it.
+    const gone = await b.browser.eval(
+      () =>
+        new Promise((resolve) => {
+          const request = indexedDB.deleteDatabase('drome')
+          request.onsuccess = () => resolve('gone')
+          request.onerror = () => resolve(String(request.error))
+        }),
+    )
+    assert.equal(gone, 'gone')
+    await b.open('/app/?again=' + n)
+    await dietLogged(b)
+  }
+  const bothLogged = () =>
+    b.browser.waitFor(() => {
+      const labels = [...document.querySelectorAll('button')].map((button) => button.getAttribute('aria-label') ?? '')
+      return labels.some((label) => label.startsWith('Un-mark no junk')) && labels.some((label) => label.startsWith('Un-mark diet'))
+    })
+  await b.tap('Attest no junk or alcohol today')
+  await bothLogged()
+  await b.open()
+  await bothLogged()
 })
 
 test('a page kept from before a deploy finds its way to the new one', async (t) => {

@@ -4,10 +4,13 @@
 // the new image, so a tab killed at any instant has all of a log or none of
 // it, and two tabs cannot overwrite each other.
 //
-// The promise `write` returns settles only after the transaction is on disk.
-// Nothing may tell the person a log is saved before that.
+// The promise `write` returns settles only after the transaction is on disk
+// and a second copy is made (copy.ts). Nothing may tell the person a log is
+// saved before that. IndexedDB can come back empty or behind: some browsers
+// throw it away when they think it is damaged. Then the copy is put back.
 
 import { Core, CoreError, type Calls, type Reads } from './bridge'
+import { Copy } from './copy'
 
 const DB_NAME = 'drome'
 const DB_VERSION = 1
@@ -15,6 +18,17 @@ const KV = 'kv'
 const PHOTOS = 'photos'
 const IMAGE = 'image'
 const PREVIOUS = 'image.prev'
+const LINE = 'line'
+
+/** Written by the first change and there ever after, so its absence later
+ *  means that the browser has lost the database. */
+interface Line {
+  id: string
+  /** Goes up with every change to the settings. */
+  settings: number
+  /** Pictures are still to be put back from the copy. */
+  restoring?: boolean
+}
 
 interface ImageRecord {
   rev: number
@@ -29,6 +43,15 @@ interface ImageRecord {
 interface Pending {
   id: string
   value?: { is: unknown }
+  copy?: ToCopy
+}
+
+/** What a finished transaction leaves to be copied. */
+interface ToCopy {
+  line: Line
+  image?: ImageRecord
+  settings?: boolean
+  photos?: PhotoChange
 }
 
 export interface PhotoChange {
@@ -90,12 +113,30 @@ const finished = (tx: IDBTransaction) =>
     tx.onabort = () => reject(tx.error ?? new DOMException('aborted', 'AbortError'))
   })
 
+/** The database this page was using is gone, and an empty one is in its place. */
+const vanished = () => new DOMException('storage came back empty', 'DataError')
+
+/** Collects every setting during `tx`; read the result once it is complete. */
+function collectSettings(kv: IDBObjectStore): () => Record<string, unknown> {
+  const parts = [IDBKeyRange.upperBound(IMAGE, true), IDBKeyRange.lowerBound(PREVIOUS, true)].map(
+    (range) => [kv.getAllKeys(range), kv.getAll(range)] as const,
+  )
+  return () =>
+    Object.fromEntries(
+      parts
+        .flatMap(([keys, values]) => keys.result.map((key, i) => [String(key), values.result[i]] as const))
+        .filter(([key]) => key !== LINE),
+    )
+}
+
 const utcDay = () => new Date().toISOString().slice(0, 10)
 
 export class Store {
   #idb: IDBDatabase | null
   #core: Core
   #rev: number
+  #line: Line | undefined
+  #copy: Copy | null
   #queue: Promise<unknown> = Promise.resolve()
   #channel: BroadcastChannel | null = null
   #listeners = new Set<() => void>()
@@ -105,10 +146,12 @@ export class Store {
   /** True when the newest image was damaged and an earlier one was opened. */
   recoveredFromEarlier = false
 
-  private constructor(idb: IDBDatabase | null, core: Core, rev: number) {
+  private constructor(idb: IDBDatabase | null, core: Core, rev: number, line?: Line, copy: Copy | null = null) {
     this.#idb = idb
     this.#core = core
     this.#rev = rev
+    this.#line = line
+    this.#copy = copy
     this.durable = idb !== null
     if (idb && typeof BroadcastChannel !== 'undefined') {
       this.#channel = new BroadcastChannel(DB_NAME)
@@ -133,25 +176,24 @@ export class Store {
         return new Store(null, new Core(null), 0)
       }
     }
-    const tx = idb.transaction(KV, 'readonly')
-    const [current, previous] = await Promise.all([
-      settled<ImageRecord | undefined>(tx.objectStore(KV).get(IMAGE)),
-      settled<ImageRecord | undefined>(tx.objectStore(KV).get(PREVIOUS)),
-    ])
-    if (!current) return new Store(idb, new Core(null), 0)
-    try {
-      return new Store(idb, new Core(current.bytes), current.rev)
-    } catch (error) {
-      console.error('newest image did not open', error)
-      if (!previous) throw new DamagedStoreError(String(error))
+    const copy = await Copy.open()
+    const { current, previous, line } = await load(idb, copy)
+    let store: Store
+    if (!current) store = new Store(idb, new Core(null), 0, line, copy)
+    else {
       try {
-        const store = new Store(idb, new Core(previous.bytes), current.rev)
-        store.recoveredFromEarlier = true
-        return store
-      } catch {
-        throw new DamagedStoreError(String(error))
+        store = new Store(idb, new Core(current.bytes), current.rev, line, copy)
+      } catch (error) {
+        console.error('newest image did not open', error)
+        const others = line && copy ? (await copy.images().catch(() => [])).filter((image) => image.line === line.id) : []
+        const other = [...others, ...(previous ? [previous] : [])].find(opens)
+        if (!other) throw new DamagedStoreError(String(error))
+        store = new Store(idb, new Core(other.bytes), current.rev, line, copy)
+        store.recoveredFromEarlier = other.rev !== current.rev
       }
     }
+    void store.#tidy().catch((error) => console.warn('the second copy is behind', error))
+    return store
   }
 
   /** Reads, from memory. */
@@ -179,6 +221,7 @@ export class Store {
       try {
         const result = await this.#attempt(change, options, pending)
         this.#channel?.postMessage(this.#rev)
+        await this.#copyOut(pending.copy!)
         return result
       } catch (error) {
         // The core said no: its own transaction rolled back, nothing to retry.
@@ -193,6 +236,7 @@ export class Store {
         const saved = await this.#reopen().catch(() => undefined)
         if (pending.value && landed(saved, pending.id)) {
           this.#channel?.postMessage(this.#rev)
+          await this.#copyOut({ ...pending.copy!, line: this.#line!, image: saved })
           return pending.value.is as R
         }
         if (attempt === 3) throw new SaveError(error)
@@ -221,10 +265,12 @@ export class Store {
       let refusal: unknown = null
       let nextRev = 0
 
+      const named = kv.get(LINE) as IDBRequest<Line | undefined>
       const lookup = kv.get(IMAGE) as IDBRequest<ImageRecord | undefined>
       lookup.onsuccess = () => {
         try {
           const saved = lookup.result
+          if (this.#line && !named.result) throw vanished()
           this.#adopt(saved)
           const value = change(this.#core.call)
           pending.value = { is: value }
@@ -237,7 +283,11 @@ export class Store {
             if (setting === undefined) kv.delete(key)
             else kv.put(setting, key)
           }
+          const line: Line = named.result ? { ...named.result } : { id: crypto.randomUUID(), settings: 0 }
+          if (options.kv) line.settings++
+          if (options.kv || !named.result) kv.put(line, LINE)
           const photos = typeof options.photos === 'function' ? options.photos() : options.photos
+          pending.copy = { line, image: record, photos, settings: options.kv !== undefined }
           if (photos) {
             const store = tx.objectStore(PHOTOS)
             if (photos.removeAll) store.clear()
@@ -252,6 +302,7 @@ export class Store {
       tx.oncomplete = () => {
         over()
         this.#rev = nextRev
+        this.#line = pending.copy!.line
         resolve(pending.value!.is as R)
       }
       tx.onabort = () => {
@@ -259,7 +310,7 @@ export class Store {
         // Calls that ran before the failure are in memory but not on disk.
         // Forget them: the next read must show what is saved. (If even the
         // lookup failed, nothing ran and the memory copy is still right.)
-        if (lookup.readyState === 'done' && !lookup.error) this.#rollback(lookup.result)
+        if (lookup.readyState === 'done' && !lookup.error && (named.result || !this.#line)) this.#rollback(lookup.result)
         reject(refusal ?? tx.error)
       }
     })
@@ -289,10 +340,66 @@ export class Store {
 
   async #reopen(): Promise<ImageRecord | undefined> {
     this.#idb = await openDatabase()
-    const tx = this.#idb.transaction(KV, 'readonly')
-    const saved = await settled<ImageRecord | undefined>(tx.objectStore(KV).get(IMAGE))
-    this.#replace(saved)
-    return saved
+    const { current, line } = await load(this.#idb, this.#copy)
+    if (this.#line && !line) throw vanished()
+    this.#line = line
+    this.#replace(current)
+    return current
+  }
+
+  /** Nothing is waiting on a picture that could not be copied: #tidy will. */
+  async #copyOut({ line, image, settings, photos }: ToCopy): Promise<void> {
+    const copy = this.#copy
+    if (!copy) return
+    await copy.settle(
+      (async () => {
+        if (photos?.removeAll) for (const ref of await copy.photoRefs()) await copy.removePhoto(ref)
+        for (const ref of photos?.remove ?? []) await copy.removePhoto(ref)
+        for (const { ref, bytes, type } of photos?.put ?? []) await copy.putPhoto(ref, { bytes, type })
+        if (image) await copy.putImage({ ...image, bytes: image.bytes as Uint8Array<ArrayBuffer>, line: line.id })
+        if (settings) await this.#copySettings(copy)
+      })(),
+    )
+  }
+
+  async #copySettings(copy: Copy): Promise<void> {
+    const tx = this.#idb!.transaction(KV, 'readonly')
+    const named = tx.objectStore(KV).get(LINE) as IDBRequest<Line | undefined>
+    const values = collectSettings(tx.objectStore(KV))
+    await finished(tx)
+    if (named.result) await copy.putSettings({ rev: named.result.settings, line: named.result.id, values: values() })
+  }
+
+  /** Brings the copy level with the database: the first time, and after a
+   *  save whose copy did not get made. */
+  async #tidy(): Promise<void> {
+    const copy = this.#copy
+    if (!copy || !this.#idb) return
+    const [image, settings, copied] = [await copy.newest('image'), await copy.newest('settings'), await copy.photoRefs()]
+    const begin = () => this.#idb!.transaction([KV, PHOTOS], 'readwrite')
+    // After `copied`: a picture is always in the database before the copy.
+    const tx = begin()
+    const kv = tx.objectStore(KV)
+    const saved = kv.get(IMAGE) as IDBRequest<ImageRecord | undefined>
+    const named = kv.get(LINE) as IDBRequest<Line | undefined>
+    const refs = tx.objectStore(PHOTOS).getAllKeys()
+    let line: Line | undefined
+    refs.onsuccess = () => {
+      line = named.result
+      if (!line && saved.result) kv.put((line = { id: crypto.randomUUID(), settings: 0 }), LINE)
+    }
+    await finished(tx)
+    if (!line || line.restoring) return
+    this.#line ??= line
+    const behind = (have: { line: string; rev: number } | undefined, rev: number) => have?.line !== line!.id || have.rev < rev
+    if (saved.result && behind(image, saved.result.rev)) await this.#copyOut({ line, image: saved.result })
+    if (behind(settings, line.settings)) await this.#copySettings(copy)
+    const here = refs.result.map(String)
+    for (const ref of copied.filter((ref) => !here.includes(ref))) await copy.removePhoto(ref)
+    for (const ref of here.filter((ref) => !copied.includes(ref))) {
+      const photo = await this.photo(ref)
+      if (photo) await copy.putPhoto(ref, photo)
+    }
   }
 
   /** Picks up what another tab saved. Call when the page comes back into view. */
@@ -307,8 +414,11 @@ export class Store {
       const before = this.#rev
       try {
         if (this.#idb === broken) throw giveUp()
-        const tx = this.#idb.transaction(KV, 'readonly')
-        this.#adopt(await settled<ImageRecord | undefined>(tx.objectStore(KV).get(IMAGE)))
+        const kv = this.#idb.transaction(KV, 'readonly').objectStore(KV)
+        const [saved, line] = await Promise.all([settled<ImageRecord | undefined>(kv.get(IMAGE)), settled<Line | undefined>(kv.get(LINE))])
+        if (this.#line && !line) throw vanished()
+        this.#line = line
+        this.#adopt(saved)
       } catch {
         try {
           this.#idb.close()
@@ -344,7 +454,7 @@ export class Store {
 
   async setting<T>(key: string): Promise<T | undefined> {
     if (!this.#idb) return this.#memory.get(key) as T | undefined
-    return this.#steady(async (idb) => settled<T>(idb.transaction(KV).objectStore(KV).get(key)))
+    return this.#look((tx) => tx.objectStore(KV).get(key) as IDBRequest<T | undefined>)
   }
 
   async setSetting(key: string, value: unknown): Promise<void> {
@@ -354,28 +464,133 @@ export class Store {
     }
     await this.#steady(async (idb) => {
       const tx = idb.transaction(KV, 'readwrite', { durability: 'strict' })
-      if (value === undefined) tx.objectStore(KV).delete(key)
-      else tx.objectStore(KV).put(value, key)
+      const kv = tx.objectStore(KV)
+      const named = kv.get(LINE) as IDBRequest<Line | undefined>
+      if (value === undefined) kv.delete(key)
+      else kv.put(value, key)
+      let line: Line
+      named.onsuccess = () => {
+        if (this.#line && !named.result) return tx.abort()
+        line = { ...(named.result ?? { id: crypto.randomUUID(), settings: 0 }) }
+        line.settings++
+        kv.put(line, LINE)
+      }
       await finished(tx)
+      this.#line = line!
+      await this.#copyOut({ line: line!, settings: true })
     })
   }
 
   /** Undefined only when this browser has no such picture. */
   async photo(ref: string): Promise<StoredPhoto | undefined> {
     if (!this.#idb) return undefined
-    return this.#steady(async (idb) =>
-      settled<StoredPhoto | undefined>(idb.transaction(PHOTOS).objectStore(PHOTOS).get(ref)),
-    )
+    return this.#look((tx) => tx.objectStore(PHOTOS).get(ref) as IDBRequest<StoredPhoto | undefined>)
   }
 
   async photoRefs(): Promise<string[]> {
     if (!this.#idb) return []
-    return (await settled(
-      this.#idb.transaction(PHOTOS).objectStore(PHOTOS).getAllKeys(),
-    )) as string[]
+    return (await this.#look((tx) => tx.objectStore(PHOTOS).getAllKeys())) as string[]
+  }
+
+  /** One read. An emptied database throws: it must not pass for "nothing". */
+  #look<T>(ask: (tx: IDBTransaction) => IDBRequest<T>): Promise<T> {
+    return this.#steady(async (idb) => {
+      const tx = idb.transaction([KV, PHOTOS])
+      const [line, found] = await Promise.all([settled<Line | undefined>(tx.objectStore(KV).get(LINE)), settled(ask(tx))])
+      if (this.#line && !line) throw vanished()
+      return found
+    })
   }
 
   #memory = new Map<string, unknown>()
+}
+
+interface Loaded {
+  current?: ImageRecord
+  previous?: ImageRecord
+  line?: Line
+}
+
+function opens(image: { bytes: Uint8Array }): boolean {
+  try {
+    new Core(image.bytes).close()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** What is saved. If the database is empty or behind its copy, the copy is put
+ *  back first. */
+async function load(idb: IDBDatabase, copy: Copy | null): Promise<Loaded> {
+  const look = async (tx: IDBTransaction): Promise<Loaded> => {
+    const kv = tx.objectStore(KV)
+    const [current, previous, line] = await Promise.all([
+      settled<ImageRecord | undefined>(kv.get(IMAGE)),
+      settled<ImageRecord | undefined>(kv.get(PREVIOUS)),
+      settled<Line | undefined>(kv.get(LINE)),
+    ])
+    return { current, previous, line }
+  }
+  const found = await look(idb.transaction(KV, 'readonly'))
+  if (!copy) return found
+  /** Whether a copy holds more than the database does. */
+  const ahead = (have: Loaded, image: { line: string; rev: number }) =>
+    !have.current || (have.line?.id === image.line && image.rev > have.current.rev)
+  try {
+    const newest = await copy.newest('image')
+    if (newest && ahead(found, newest)) {
+      const image = (await copy.images()).find((image) => ahead(found, image) && opens(image))
+      if (image) {
+        const settings = await copy.settings(image.line)
+        const { line, ...record } = image
+        const tx = idb.transaction(KV, 'readwrite', { durability: 'strict' })
+        const now = await look(tx)
+        // Another tab may have put it back, or moved on, in the meantime.
+        if (ahead(now, image)) {
+          const kv = tx.objectStore(KV)
+          kv.put(record, IMAGE)
+          const since = now.line?.id === line ? now.line.settings : -1
+          const newer = settings && settings.rev > since ? settings : undefined
+          for (const [key, value] of Object.entries(newer?.values ?? {})) kv.put(value, key)
+          kv.put({ id: line, settings: newer?.rev ?? Math.max(since, 0), restoring: true } satisfies Line, LINE)
+          console.warn('this browser lost its storage; putting the copy back')
+        }
+        await finished(tx)
+      }
+    }
+  } catch (error) {
+    // Never start empty while there may be something to put back.
+    if (!found.current && (await copy.newest('image').catch(() => undefined))) throw error
+    console.warn('the second copy was not read', error)
+    return found
+  }
+  const whole = await look(idb.transaction(KV, 'readonly'))
+  if (whole.line?.restoring) whole.line = await restorePhotos(idb, copy, whole.line)
+  return whole
+}
+
+async function restorePhotos(idb: IDBDatabase, copy: Copy, line: Line): Promise<Line> {
+  const here = (await settled(idb.transaction(PHOTOS).objectStore(PHOTOS).getAllKeys())).map(String)
+  try {
+    for (const ref of await copy.photoRefs()) {
+      const photo = here.includes(ref) ? undefined : await copy.photo(ref)
+      if (!photo) continue
+      const tx = idb.transaction(PHOTOS, 'readwrite')
+      tx.objectStore(PHOTOS).put(photo, ref)
+      await finished(tx)
+    }
+  } catch (error) {
+    console.warn('not every picture is back yet', error)
+    return line // The next opening goes on.
+  }
+  const tx = idb.transaction(KV, 'readwrite')
+  const kv = tx.objectStore(KV)
+  const now = (await settled<Line | undefined>(kv.get(LINE))) ?? line
+  const done: Line = { id: now.id, settings: now.settings }
+  kv.put(done, LINE)
+  await finished(tx)
+  return done
 }
 
 function openDatabase(): Promise<IDBDatabase> {

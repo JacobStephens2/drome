@@ -50,6 +50,15 @@ at the deployed commit and nothing else. `web-ci` rebuilds and fails if they are
 - If a transaction fails, the in-memory store is thrown away, reopened from IndexedDB and the
   call retried. If it still fails the user sees "That didn't save".
 - One earlier image per day is kept (`image.prev`), used only if the current one will not open.
+- **A second copy (`core/copy.ts`).** Chrome 153 can lose the whole database: killed in the
+  middle of a save, it goes on writing after the torn record, and two openings later it calls
+  the file corrupt and starts an empty one. Nobody is told. (Chrome 159 does not.) So each image,
+  the settings and every picture are also written to Cache Storage (`days-copy`), which has files
+  of its own. `write` settles after both. If the copy fails or takes over 4 seconds, the save
+  stands without it and the next opening brings the copy level.
+- The key `line` names this history and is there from the first change on. No `line` where there
+  was one means that the browser lost the database: that is an error, never "no days". At the next
+  look the copy is put back, if it is ahead and of the same line. Pictures follow one at a time.
 - `navigator.storage.persist()` is asked for after the first log.
 - **Safari can clear a site's storage after seven days without a visit.** Two defences:
   1. Joining a group, or tapping "Keep my days safe", makes a guest account: a random key, no
