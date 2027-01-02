@@ -3,7 +3,7 @@
 //   a half-made change is never there, and two tabs never lose each other's.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, statSync, truncateSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -36,7 +36,8 @@ before(async () => {
 after(() => server.close())
 
 const profile = () => mkdtempSync(join(tmpdir(), 'drome-store-'))
-const launch = (dir) => chromium.launchPersistentContext(dir)
+// CHROME: another build to test with.
+const launch = (dir) => chromium.launchPersistentContext(dir, { executablePath: process.env.CHROME })
 const open = async (context, expectDays = false) => {
   const page = await context.newPage()
   page.on('console', (message) => (page.said ??= []).push(message.text()))
@@ -165,6 +166,182 @@ test('killed at any moment, every reported log survives', async () => {
   }
   await Promise.all([1, 2, 3].map(life))
   if (failed) throw failed
+})
+
+const forget = (page) =>
+  page.evaluate(
+    () =>
+      new Promise((resolve, reject) => {
+        const request = indexedDB.deleteDatabase('drome')
+        request.onsuccess = resolve
+        request.onerror = () => reject(request.error)
+      }).then(() => undefined),
+  )
+const water = (page, ml, secs) =>
+  page.evaluate(([ml, secs]) => store.write((c) => c.log_water({ ml, now: at(0, secs) })).then(() => undefined), [ml, secs])
+const picture = (page, ref, size) =>
+  page.evaluate(
+    ([ref, size]) => store.write(() => undefined, { photos: { put: [{ ref, bytes: new Uint8Array(size).fill(7).buffer, type: 'image/jpeg' }] } }).then(() => undefined),
+    [ref, size],
+  )
+const held = (page) =>
+  page.evaluate(async () => ({
+    ml: store.read.active_challenge() && store.read.day_state({ now: at(0, 0), date: '2026-06-21' }).water_ml,
+    key: await store.setting('guestKey'),
+    name: await store.setting('name'),
+    refs: (await store.photoRefs()).sort(),
+    photo: await store.photo('a.jpg').then((p) => p && [p.type, p.bytes.byteLength, new Uint8Array(p.bytes)[0]]),
+  }))
+
+test('a browser that throws its database away gets everything back', async () => {
+  const context = await launch(profile())
+  let page = await open(context)
+  await start(page)
+  await page.evaluate(() => store.setSetting('guestKey', 'k'))
+  await picture(page, 'a.jpg', 5000)
+  await picture(page, 'b.jpg', 10)
+  await water(page, 700, 1)
+  await page.evaluate(() => store.write(() => undefined, { kv: { name: 'Sam' } }))
+  const everything = { ml: 700, key: 'k', name: 'Sam', refs: ['a.jpg', 'b.jpg'], photo: ['image/jpeg', 5000, 7] }
+  assert.deepEqual(await held(page), everything)
+
+  // While the app is closed, twice in a row.
+  for (let n = 0; n < 2; n++) {
+    await forget(page)
+    await page.close()
+    page = await open(context, true)
+    assert.deepEqual(await held(page), everything)
+  }
+  // While it is open, before a read, a setting and a log.
+  await forget(page)
+  assert.equal(await page.evaluate(() => store.setting('guestKey')), 'k')
+  await forget(page)
+  await page.evaluate(() => store.setSetting('name', 'Alex'))
+  await forget(page)
+  await water(page, 50, 2)
+  assert.deepEqual(await held(page), { ...everything, ml: 750, name: 'Alex' })
+  await page.close()
+  page = await open(context, true)
+  assert.deepEqual(await held(page), { ...everything, ml: 750, name: 'Alex' })
+  await context.close()
+})
+
+test('a database that comes back behind is brought level', async () => {
+  const context = await launch(profile())
+  let page = await open(context)
+  await start(page)
+  await water(page, 100, 1)
+  await page.evaluate(async () => {
+    const db = await new Promise((r) => (indexedDB.open('drome').onsuccess = (e) => r(e.target.result)))
+    const kv = () => db.transaction('kv', 'readwrite').objectStore('kv')
+    const get = (key) => new Promise((r) => (kv().get(key).onsuccess = (e) => r(e.target.result)))
+    const old = { image: await get('image'), line: await get('line') }
+    await store.write((c) => c.log_water({ ml: 30, now: at(0, 2) }))
+    await store.setSetting('name', 'Sam')
+    for (const [key, value] of Object.entries(old)) await new Promise((r) => (kv().put(value, key).onsuccess = r))
+    await new Promise((r) => (kv().delete('name').onsuccess = r))
+    db.close()
+  })
+  await page.close()
+  page = await open(context, true)
+  const now = await held(page)
+  assert.deepEqual([now.ml, now.name], [130, 'Sam'])
+  await context.close()
+})
+
+test('what was deleted stays deleted, and a new start never meets the old days', async () => {
+  const context = await launch(profile())
+  let page = await open(context)
+  const copies = () => page.evaluate(async () => (await (await caches.open('days-copy')).keys()).map((r) => new URL(r.url).pathname.split('/').slice(2, 3)[0]).sort())
+  await start(page)
+  await picture(page, 'a.jpg', 10)
+  await picture(page, 'b.jpg', 10)
+  await page.evaluate(() => store.write(() => undefined, { photos: { remove: ['a.jpg'] } }))
+  await forget(page)
+  await page.reload()
+  await page.waitForFunction(() => window.open_)
+  await page.evaluate(async () => void (await window.open_(true)))
+  assert.deepEqual((await held(page)).refs, ['b.jpg'])
+
+  await page.evaluate(() => store.write((c) => c.reset_all_data(), { kv: { guestKey: undefined }, photos: { removeAll: true } }))
+  assert.deepEqual(await copies(), ['image', 'settings'])
+  await forget(page)
+  await page.close()
+  page = await open(context, true)
+  const after = await held(page)
+  assert.deepEqual([after.ml, after.refs, after.key], [null, [], undefined])
+  await context.close()
+})
+
+test('a copy that fails or never answers holds nothing up for long', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  const took = await page.evaluate(async () => {
+    const put = Cache.prototype.put
+    const time = async (ml, secs) => {
+      const from = performance.now()
+      await store.write((c) => c.log_water({ ml, now: at(0, secs) }))
+      return performance.now() - from
+    }
+    Cache.prototype.put = () => Promise.reject(new DOMException('full', 'QuotaExceededError'))
+    const refused = await time(10, 1)
+    Cache.prototype.put = () => new Promise(() => {})
+    const silent = [await time(20, 2), await time(40, 3)]
+    Cache.prototype.put = put
+    const well = await time(80, 4)
+    return { refused, silent, well }
+  })
+  assert.ok(took.refused < 1000 && took.silent[0] < 6000 && took.silent[1] < 1000 && took.well < 1000, JSON.stringify(took))
+  assert.equal(await total(page), 150)
+  // The next opening brings the copy level.
+  await page.evaluate(async () => {
+    await window.open_(true)
+    for (let n = 0; n < 100; n++) {
+      const names = (await (await caches.open('days-copy')).keys()).filter((r) => r.url.includes('/image/'))
+      if (names.length === 1) return
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    throw new Error('the copy is still behind')
+  })
+  await forget(page)
+  assert.equal((await held(page)).ml, 150)
+  await context.close()
+})
+
+// Chrome 153 writes a record in two steps. Killed between them, it goes on
+// after the torn record at the next opening, and at the one after that it calls
+// the database corrupt and starts an empty one (issue #46). Newer ones do not.
+test('a save torn in two by a kill costs nothing, however often it is opened again', async () => {
+  const dir = profile()
+  let context = await launch(dir)
+  let page = await open(context)
+  await start(page)
+  for (let i = 1; i <= 6; i++) await water(page, 10, i)
+  kill(dir)
+  await context.close().catch(() => {})
+
+  const log = readdirSync(dir, { recursive: true }).filter((f) => /IndexedDB.*leveldb.*\.log$/.test(f)).map((f) => join(dir, f)).sort().at(-1)
+  const bytes = readFileSync(log)
+  const starts = [] // Each record: a 7-byte header, then the rest. None crosses 32 KB.
+  for (let at = 0; at + 7 <= bytes.length; ) {
+    const left = 32768 - (at % 32768)
+    if (left < 7 || bytes[at + 6] === 0) at += left
+    else starts.push(at), (at += 7 + bytes.readUInt16LE(at + 4))
+  }
+  truncateSync(log, starts.at(-1) + 7)
+
+  let expected = 0
+  for (let n = 0; n < 4; n++) {
+    context = await launch(dir)
+    page = await open(context, true)
+    const found = await total(page)
+    assert.ok(n === 0 ? found === 60 : found === expected, `opening ${n + 1}: expected ${expected || 60}, found ${found}; ${page.said}`)
+    await water(page, 10, 100 + n)
+    expected = found + 10
+    kill(dir)
+    await context.close().catch(() => {})
+  }
 })
 
 test('storage that fails once at the start, or for good, never hides the days', async () => {

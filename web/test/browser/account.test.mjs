@@ -47,6 +47,7 @@ test('the offer goes away for good when dismissed on day 3', async () => {
   await page.see('Keep my days safe')
   await page.tap('Not now')
   assert.equal(await page.getByText('Keep my days safe').count(), 0)
+  await w.until('it is saved, not only hidden', async () => (await page.setting('keepSafe')) === 'never')
   await page.reload()
   await today(page)
   await page.waitForTimeout(300)

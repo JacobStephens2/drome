@@ -224,6 +224,7 @@ export async function clearStorage(context, w) {
     localStorage.clear()
     for (const { name } of await indexedDB.databases())
       await new Promise((ok) => (indexedDB.deleteDatabase(name).onsuccess = ok))
+    for (const key of await caches.keys()) await caches.delete(key)
   })
   await page.close()
 }
