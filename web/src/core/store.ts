@@ -235,6 +235,7 @@ export class Store {
       try {
         idb = await openDatabase()
       } catch (error) {
+        if (cutOff(error) && startAgain(restarted?.tap)) return new Promise(() => {})
         // Silence is not "no storage": a page Safari has frozen may hold it.
         const silent = error instanceof DOMException && error.name === 'TimeoutError'
         if (attempt < (silent ? 2 : 4) && typeof indexedDB !== 'undefined') {
@@ -249,8 +250,15 @@ export class Store {
     const copy = await Copy.open()
     const before = departures
     const loaded = await load(idb, copy).catch(async (error) => {
-      if (departures === before) throw error
-      await here
+      // Left meanwhile, or the connection was cut: once more, from the start.
+      if (departures === before) console.warn('opening again', error)
+      idb!.close()
+      try {
+        idb = await openDatabase()
+      } catch (why) {
+        if (cutOff(why) && startAgain(restarted?.tap)) return new Promise<never>(() => {})
+        throw why
+      }
       return load(idb, copy)
     })
     const { current, previous, line } = loaded
