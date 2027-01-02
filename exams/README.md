@@ -51,7 +51,7 @@ Everything below ran on one and the same build. Raw lines: `storage/results-48d6
 | Reload 120, dropped connection 60, full quota 60, full disk 30, silent storage 8, two tabs 25 | 0 failures | 0 failures | 0 failures |
 | Two real tabs, 25 rounds | 0 failures | | |
 | Storage process killed, 100 | | | 0 failures |
-| Storage process killed while opening, 21 (`boot.mjs`) | | | the day came back in 20; once the kill came before any of Drome had arrived |
+| Storage process killed while opening, 20 (`boot.mjs`) | | | the day came back in 19, twice after tapping "Try again"; once the kill came before any of Drome had arrived |
 
 - Chrome 153 on GitHub: [20,125 kills](https://github.com/JacobStephens2/drome/actions/runs/53268633665), 85 wiped databases, 0 days lost. The two versions before it: [19,966](https://github.com/JacobStephens2/drome/actions/runs/53261763749) and [19,603](https://github.com/JacobStephens2/drome/actions/runs/53264020243), 181 wiped, 0 lost.
 - Rules: 83,000 new histories with 970,000 calls, 0 differences from the native core. Run on `a59e8ae`, whose core is the same file byte for byte.
