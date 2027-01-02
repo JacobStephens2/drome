@@ -36,6 +36,8 @@ programs at the paths in its first lines. The other folders were run from here.
 | Storage faults | 41cd248 | reload, dropped connection, full disk and silent storage: nothing lost |
 | WebKit's storage process killed alone | 41cd248 | 100 rounds, 3 mismatches: a log the app said had failed was in fact saved |
 | 75 days + sync + storage wipe | 41cd248, 6db1064 | Chromium and Firefox twice, WebKit once: every device ends equal. WebKit's storage-wipe step still has to be run with the corrected script |
+| Issue 47, WebKit | 8626715 | `tabs 41 25`: 25 rounds, 600 pours, 0 failures. `STORAGE=1 kill.mjs`, seeds 1 and 2: 100 kills, 644 logs, none wrongly called unsaved, 0 failures. `restart.mjs`: 22 rounds, back by itself in about 0.6 s, both messages about a lost tap true |
+| 75 days + sync + storage wipe, WebKit | 8626715 (seed 21); just before it (seeds 4, 15, 16) | 4 full runs, 0 failures |
 
 `results*` files hold the raw lines. Notes for reading them:
 
@@ -46,8 +48,14 @@ programs at the paths in its first lines. The other folders were run from here.
   using. It now puts that screen away and goes on.
 - Firefox `reload`, seed 41, round 114 was the test's own fault: it stopped listening before
   the page was gone. Fixed; 240 further rounds were clean.
-- WebKit `tabs` stopped in its first round. The driver opens both tabs in one window. Not explained.
+- WebKit `tabs` stopped in its first round, and that was the app. WebKit freezes a page that is left
+  in the middle of a save with its transaction open, and then no page of the site gets an answer
+  from storage. `storage/leave.mjs` shows it without any Drome code: `plain` sticks, `abort` does not.
+  Two frames or two tabs by themselves are fine (`locks.mjs`, `pair.mjs`).
+- One case of that is left, and no page can prevent it: being left in the instant it creates its
+  database. Closing the tab cures it.
 - WebKit seed 2 "stopped" after the storage wipe: this WebKitGTK launcher keeps no cookies when
   closed (`days/cookie.mjs`), so there the page is reopened without closing the browser.
-- WebKit seed 4 hung on day 38 or later with the browser process idle. 180 plain reopenings
-  (`days/reopen.mjs`) did not repeat it. Not explained.
+- WebKit seed 4 hung on day 38 or later with the browser process idle. That fits the same fault (the
+  run reopens the app by leaving its page), but the hang itself was never caught in the act. Seed 4
+  and three more seeds now finish.
