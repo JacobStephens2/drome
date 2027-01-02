@@ -68,7 +68,7 @@ at the deployed commit and nothing else. `web-ci` rebuilds and fails if they are
   Closing the tab cures it.
 - **Safari can restart its storage** behind an open page, which can then never save again
   ("Connection to Indexed Database server lost"). The page reloads itself: at once when nobody is
-  busy, otherwise at the next save. A tap that was under way is looked up afterwards by its write
+  busy, otherwise at the next save, and also when it happens while Drome is opening. A tap that was under way is looked up afterwards by its write
   id, and only if it is missing does a message say so.
 - A save is tried again for 5 seconds. If storage is still away after that, the message says that
   Drome can't tell, never that nothing was changed.

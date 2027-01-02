@@ -602,3 +602,37 @@ test('storage that never answers at the start is an error, not an app that saves
   assert.equal(await opened, 'TimeoutError')
   await context.close()
 })
+
+test('a browser that restarts its storage while Drome is opening gets a fresh page too', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  await page.evaluate(() => store.write((c) => c.log_water({ ml: 300, now: at(0, 1) })).then(() => undefined))
+  // Before the database is open, and between that and the first read; for
+  // someone with days here and for a newcomer.
+  for (const [at_, expectDays] of [['open', true], ['open', false], ['read', true]]) {
+    await page.reload() // By hand, so that it is not taken for a page that reloads in circles.
+    await page.waitForFunction(() => window.open_)
+    const loaded = page.waitForEvent('load', { timeout: 5000 })
+    await page.evaluate(
+      ([at_, expectDays]) => {
+        const lost = () => {
+          throw new DOMException('Connection to Indexed Database server lost. Refresh the page to try again', 'UnknownError')
+        }
+        if (at_ === 'open') IDBFactory.prototype.open = lost
+        else
+          IDBDatabase.prototype.transaction = () => {
+            IDBFactory.prototype.open = lost
+            throw new DOMException('The database connection is closing.', 'InvalidStateError')
+          }
+        void open_(expectDays).catch(() => {})
+      },
+      [at_, expectDays],
+    )
+    await loaded
+    await page.waitForFunction(() => window.open_)
+    const ml = await page.evaluate(() => open_(true).then(() => store.read.day_state({ now: at(0, 2), date: '2026-06-21' }).water_ml))
+    assert.equal(ml, 300, at_)
+  }
+  await context.close()
+})
