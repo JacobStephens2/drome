@@ -2,13 +2,13 @@ name: exam-hunt
 
 # Issues #46 and #48: kills Chromium over and over on GitHub's machines, where a
 # challenge once went missing, and keeps the storage files if it happens again.
-# Any change here runs it again, on the app as merged into this branch.
+# Runs again when it or the app's storage changes on this branch.
 # Lives on the exams branch only.
 
 on:
   push:
     branches: [claude/big-bets-4sge7o-exams]
-    paths: ["exams/hunt/**", ".github/workflows/exam-hunt.yml"]
+    paths: ["exams/hunt/**", ".github/workflows/exam-hunt.yml", "web/src/core/store.ts", "web/src/core/copy.ts"]
 
 permissions:
   contents: read
