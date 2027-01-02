@@ -50,14 +50,14 @@ pub struct PullResult {
 
 /// Local account context and reset generation captured by `prepare_sync`.
 /// The client passes this back to `apply_sync_response` after the request.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Serialize, Deserialize)]
 pub struct SyncContext {
     pub context: String,
     pub reset_epoch: i64,
 }
 
 /// A consistent snapshot of the request fields and their local context.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Serialize)]
 pub struct PreparedSync {
     pub local_context: SyncContext,
     pub device_id: String,
@@ -68,7 +68,7 @@ pub struct PreparedSync {
 
 /// The data the store persists from a successful sync response. The optional
 /// winner ID comes from the server's `active_challenge_conflict` field.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Deserialize)]
 pub struct SyncResponseChanges {
     pub acked_uuids: Vec<String>,
     pub config_json: String,
@@ -172,7 +172,7 @@ pub fn validate_wire_event(e: &WireEvent) -> Result<()> {
         epoch_secs: e.logged_at_epoch,
         tz_offset_secs: e.tz_offset_secs,
     }
-    .wall_secs()?;
+    .check_storable()?;
     if let Some(date) = &e.effective_date {
         time::parse_date(date)?;
     }
@@ -198,6 +198,7 @@ pub fn validate_wire_event(e: &WireEvent) -> Result<()> {
 /// which would otherwise 500 the whole group view.
 pub fn validate_challenge_slot(slot: &ConfigChallengeSlot) -> Result<()> {
     let c = &slot.challenge;
+    c.created_at.check_storable()?;
     crate::api::validate_challenge_config(
         &c.start_date,
         c.length_days,
@@ -607,6 +608,7 @@ fn apply_challenge_slot(conn: &Connection, slot: &ConfigChallengeSlot, force: bo
     }
     let c = &slot.challenge;
     validate_wire_id(&c.id, "challenge id")?;
+    c.created_at.check_storable()?;
     crate::api::validate_challenge_config(
         &c.start_date,
         c.length_days,

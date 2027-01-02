@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use rand::RngCore;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::auth::{EMAIL_ATTEMPT_WINDOW_SECS, EMAIL_CODE_RESEND_COOLDOWN_SECS};
 use crate::error::ApiError;
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS session (
 );
 
 CREATE INDEX IF NOT EXISTS idx_session_account ON session (account_id);
+CREATE INDEX IF NOT EXISTS idx_session_expiry ON session (expires_at_epoch);
 
 CREATE TABLE IF NOT EXISTS event (
     account_id INTEGER NOT NULL REFERENCES account(id),
@@ -81,8 +82,17 @@ CREATE TABLE IF NOT EXISTS groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     invite_code TEXT NOT NULL UNIQUE,
+    -- The organizer. Passes to the longest-standing member when they leave.
     created_by_account INTEGER NOT NULL REFERENCES account(id),
-    created_at_epoch INTEGER NOT NULL
+    created_at_epoch INTEGER NOT NULL,
+    -- docs/WEB.md \"Server additions\": the season (allowlisted id) and the
+    -- shared start date, both optional.
+    season TEXT,
+    start_date TEXT,
+    -- 1 only for groups created while the group pass was on. Older groups and
+    -- groups created while it was off never need one.
+    pass_required INTEGER NOT NULL DEFAULT 0,
+    pass_paid_at_epoch INTEGER
 );
 
 -- Group membership. display_name is PER-MEMBERSHIP (a user may present a
@@ -101,6 +111,71 @@ CREATE TABLE IF NOT EXISTS membership (
 );
 
 CREATE INDEX IF NOT EXISTS idx_membership_group ON membership (group_id);
+
+-- People who joined a full group (docs/WEB.md \"Group pass\"). Kept OUT of
+-- `membership` on purpose: every member-facing query reads that table, so a
+-- waiting person can neither see the group nor be seen by it. `id` is the
+-- join order in which seats are given out.
+CREATE TABLE IF NOT EXISTS group_waiting (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- CASCADE for the sake of a rollback: the version before this table deletes
+    -- accounts without knowing that it exists.
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL,
+    joined_at_epoch INTEGER NOT NULL,
+    display_name TEXT NOT NULL,
+    UNIQUE (account_id, group_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_waiting_group ON group_waiting (group_id, id);
+
+-- Checkout pages opened for a group: an open one is handed out again, and a
+-- payment is judged against the price it was offered at even if the price has
+-- changed since.
+CREATE TABLE IF NOT EXISTS group_pass_checkout (
+    session_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    created_at_epoch INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    -- Moved forward when Stripe says the page is no use any more.
+    expires_at_epoch INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_pass_checkout_group ON group_pass_checkout (group_id);
+
+-- Payments received. No account, name or email. A refund is only noted here;
+-- it never changes the group. needs_refund marks money that bought nothing.
+CREATE TABLE IF NOT EXISTS group_pass_payment (
+    session_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    payment_intent TEXT,
+    amount_cents INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    paid_at_epoch INTEGER NOT NULL,
+    refunded_at_epoch INTEGER,
+    refunded_cents INTEGER,
+    needs_refund INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_pass_payment_intent
+    ON group_pass_payment (payment_intent);
+
+-- Webhook events already handled, so a redelivery is a no-op.
+CREATE TABLE IF NOT EXISTS stripe_event (
+    event_id TEXT PRIMARY KEY,
+    received_at_epoch INTEGER NOT NULL
+);
+
+-- Daily totals (docs/WEB.md \"Counts\"). Nothing here points at a person, a
+-- device or an address.
+CREATE TABLE IF NOT EXISTS daily_count (
+    day TEXT NOT NULL,
+    event TEXT NOT NULL,
+    n INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, event)
+);
 
 -- In-app nudges (docs/PHASE2.md: \"a nudge row the member sees on next sync\").
 -- Content-free: only who nudged whom, in which group, and whether it has been
@@ -176,6 +251,69 @@ pub fn open(db_path: &str) -> Result<Connection, ApiError> {
     ensure_email_code_limits(&mut conn)?;
     ensure_membership_display_name(&conn)?;
     ensure_membership_member_handle(&conn)?;
+    ensure_group_web_columns(&conn)?;
+    ensure_group_organizers(&conn)?;
+    Ok(conn)
+}
+
+/// Idempotently adds the season and group-pass columns to a DB created before
+/// Drome in the browser. `pass_required` defaults to 0, so every group that
+/// already exists stays free of the pass for good.
+fn ensure_group_web_columns(conn: &Connection) -> Result<(), ApiError> {
+    for (column, definition) in [
+        ("season", "TEXT"),
+        ("start_date", "TEXT"),
+        ("pass_required", "INTEGER NOT NULL DEFAULT 0"),
+        ("pass_paid_at_epoch", "INTEGER"),
+    ] {
+        let has: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('groups') WHERE name = ?1",
+                [column],
+                |r| r.get(0),
+            )
+            .map_err(ApiError::internal)?;
+        if !has {
+            conn.execute(
+                &format!("ALTER TABLE groups ADD COLUMN {column} {definition}"),
+                [],
+            )
+            .map_err(ApiError::internal)?;
+        }
+    }
+    Ok(())
+}
+
+/// Earlier builds left `created_by_account` pointing at a creator who had left
+/// the group. That account is now the organizer, so hand such groups to their
+/// longest-standing member.
+fn ensure_group_organizers(conn: &Connection) -> Result<(), ApiError> {
+    conn.execute(REASSIGN_ABSENT_ORGANIZERS_SQL, [])
+        .map(|_| ())
+        .map_err(ApiError::internal)
+}
+
+/// Gives every group whose organizer is no longer a member to the member who
+/// has been there longest.
+pub(crate) const REASSIGN_ABSENT_ORGANIZERS_SQL: &str = "
+UPDATE groups SET created_by_account = (
+    SELECT m.account_id FROM membership m WHERE m.group_id = groups.id
+    ORDER BY m.joined_at_epoch, m.rowid LIMIT 1
+)
+WHERE NOT EXISTS (
+        SELECT 1 FROM membership m
+        WHERE m.group_id = groups.id AND m.account_id = groups.created_by_account
+      )
+  AND EXISTS (SELECT 1 FROM membership m WHERE m.group_id = groups.id)";
+
+/// Opens an existing DB for reading only (`drome-server stats`). Runs no
+/// migrations and can never write.
+pub fn open_read_only(db_path: &str) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
 

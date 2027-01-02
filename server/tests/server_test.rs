@@ -14,66 +14,19 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::StatusCode;
 use common::{
-    json_request, json_request_from_peer, json_request_with_body, sign_token,
-    sign_token_with_nonce, test_server, test_server_email, test_server_email_in_dir,
-    test_server_opts, test_server_with_clock, valid_token, RecordingSender, AUDIENCE, ISSUER,
+    at, challenge_cfg, json_request, json_request_from_peer, json_request_with_body, new_client,
+    sign_token, sign_token_with_nonce, sync, sync_request_body, test_server, test_server_email,
+    test_server_email_in_dir, test_server_opts, test_server_with_clock, valid_token,
+    RecordingSender, AUDIENCE, CTX, GALLON_ML, ISSUER,
 };
 use drome_core::{
-    BackfilledDay, DromeStore, LocalInstant, NewChallenge, PreparedSync, RulesetKind, SyncOutcome,
-    SyncResponseChanges, WireEvent, JOB_EXTRA_ID,
+    BackfilledDay, DromeStore, LocalInstant, NewChallenge, PreparedSync, RulesetKind, WireEvent,
+    JOB_EXTRA_ID,
 };
 use drome_server::Clock;
 use futures_util::stream;
 use serde_json::{json, Value};
-use tempfile::TempDir;
 use tokio::{sync::oneshot, time::timeout};
-
-const TZ: i32 = -18_000;
-const GALLON_ML: i64 = 3_785;
-const CTX: &str = "acct";
-
-// --- client-store helpers --------------------------------------------------
-
-struct Client {
-    _dir: TempDir,
-    store: Arc<DromeStore>,
-}
-
-fn new_client() -> Client {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir
-        .path()
-        .join("client.sqlite")
-        .to_string_lossy()
-        .into_owned();
-    let store = DromeStore::open(path).expect("open client store");
-    Client { _dir: dir, store }
-}
-
-fn at(date: &str, hour: i64, minute: i64) -> LocalInstant {
-    let d = drome_core::time::parse_date(date).expect("test date");
-    let wall =
-        drome_core::time::wall_secs_at_midnight(d).expect("in range") + hour * 3_600 + minute * 60;
-    LocalInstant {
-        epoch_secs: wall - i64::from(TZ),
-        tz_offset_secs: TZ,
-    }
-}
-
-fn challenge_cfg(start_date: &str, created_at: LocalInstant) -> NewChallenge {
-    NewChallenge {
-        ruleset: RulesetKind::Flexible,
-        start_date: start_date.into(),
-        length_days: 75,
-        day_cutoff_minutes: 240,
-        waking_start_minutes: 420,
-        waking_end_minutes: 1320,
-        initial_water_goal_ml: GALLON_ML,
-        diet_description: Some("no sweets, no alcohol".into()),
-        current_book: Some("Deep Work".into()),
-        created_at,
-    }
-}
 
 /// Logs a mixed day-14 (water + correction, two workouts, all attestations,
 /// reading, a photo with a ref, an extra, and a revoke) on `store`.
@@ -107,48 +60,6 @@ fn log_mixed_day(store: &DromeStore) {
     store
         .log_extra_done(JOB_EXTRA_ID.into(), at(d, 21, 2), None)
         .expect("extra2");
-}
-
-fn sync_request_body(prepared: &PreparedSync) -> Value {
-    let config: Value = serde_json::from_str(&prepared.config_json).expect("config json");
-    json!({
-        "device_id": prepared.device_id,
-        "last_server_seq": prepared.last_server_seq,
-        "events": prepared.events,
-        "config": config,
-    })
-}
-
-/// One full sync round-trip for a client store against the server, returning
-/// the parsed response so tests can inspect wire fields and conflicts.
-async fn sync(app: &axum::Router, token: &str, store: &DromeStore) -> Value {
-    let prepared = store
-        .prepare_sync(CTX.into(), 10_000)
-        .expect("prepare sync");
-    let (status, resp) = json_request(
-        app,
-        "POST",
-        "/v1/sync",
-        Some(token),
-        sync_request_body(&prepared),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "sync failed: {resp}");
-
-    let changes = SyncResponseChanges {
-        acked_uuids: serde_json::from_value(resp["acked_uuids"].clone()).expect("acked"),
-        config_json: resp["config"].to_string(),
-        winner_challenge_id: resp["active_challenge_conflict"]["winner_challenge_id"]
-            .as_str()
-            .map(str::to_owned),
-        events: serde_json::from_value(resp["events"].clone()).expect("pulled events"),
-        new_last_server_seq: resp["new_last_server_seq"].as_i64().expect("new seq"),
-    };
-    let result = store
-        .apply_sync_response(prepared.local_context, changes)
-        .expect("apply sync response");
-    assert_eq!(result.outcome, SyncOutcome::Applied);
-    resp
 }
 
 async fn sync_with_paused_body(

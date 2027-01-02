@@ -1,0 +1,49 @@
+.backfill { display: flex; flex-direction: column; --dot: clamp(34px, 10.2vw, 44px); }
+.backfill > .sub { margin-bottom: var(--xs); }
+.backfill-weekbar { display: flex; align-items: center; justify-content: space-between; margin: 0 calc(-1 * var(--s)); }
+.backfill-weekbar strong { font-size: 15px; font-weight: 800; }
+.backfill-weekbar .icon-btn { color: var(--clay-text); }
+.backfill-weekbar .icon-btn:disabled { color: var(--ink); opacity: 0.25; }
+
+.backfill-row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(6, var(--dot)); align-items: stretch; min-height: 50px; }
+.backfill-heads { min-height: 22px; }
+.backfill-heads span { display: grid; place-items: center; color: var(--ink-60); }
+.backfill-heads path { fill: none; stroke: currentColor; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
+
+.backfill-pager { display: flex; overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.backfill-pager::-webkit-scrollbar { display: none; }
+.backfill-week { flex: 0 0 100%; min-width: 0; scroll-snap-align: start; scroll-snap-stop: always; min-height: 350px; }
+
+.backfill-day { display: flex; align-items: center; gap: var(--s); min-width: 0; text-align: left; }
+.backfill-day > svg { flex: none; color: var(--ink-60); }
+.backfill-day.on > svg { color: var(--done-text); }
+.backfill-day span, .backfill-extra span { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.backfill-day b { font-size: 15px; font-weight: 800; white-space: nowrap; }
+.backfill-day small, .backfill-extra small { font-size: 11px; font-weight: 600; color: var(--ink-60); white-space: nowrap; }
+
+.backfill-dot { display: flex; align-items: center; justify-content: center; gap: 3px; }
+.backfill-dot i { width: 21px; height: 21px; border-radius: 50%; border: 2px solid var(--ink-60); opacity: 0.6; transition: background 0.12s, border-color 0.12s; }
+.backfill-dot i:not(:only-child) { width: 13px; height: 13px; }
+.backfill-dot.on i { background: var(--done); border-color: var(--done); opacity: 1; }
+/* Already logged: solid, but quieter, since it cannot be changed here. */
+.backfill-dot.logged i { opacity: 0.55; }
+.backfill [aria-disabled='true'] { cursor: default; }
+
+.backfill-extra { display: flex; align-items: center; gap: var(--s); width: 100%; min-height: 52px; margin-top: var(--xs); padding-left: var(--s); border-radius: 10px; background: var(--ink-05); text-align: left; }
+.backfill-extra > svg { color: var(--ink-60); }
+.backfill-extra.on > svg { color: var(--camel-text); }
+.backfill-extra b { font-size: 14px; font-weight: 700; }
+.backfill-extra .backfill-dot { flex-direction: row; width: var(--dot); margin-left: auto; }
+
+.backfill-foot { display: flex; flex-direction: column; gap: var(--s); padding-top: var(--m); }
+.backfill-foot > .foot { text-align: center; }
+.backfill-all { min-height: 48px; font-size: 15px; color: var(--clay-text); box-shadow: inset 0 0 0 1.5px var(--clay-text); }
+.backfill-empty { display: flex; flex-direction: column; gap: var(--s); padding: var(--xl) 0; text-align: center; }
+.backfill-empty h3 { font-size: 17px; font-weight: 700; }
+.backfill-empty .btn { margin-top: var(--l); }
+
+@media (max-width: 379px) {
+  .backfill-day { gap: 6px; }
+  .backfill-day b { font-size: 14px; }
+}
+.backfill-note { text-align: center; text-wrap: balance; }

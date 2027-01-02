@@ -16,6 +16,9 @@ required-features = ["cli"]
 
 [features]
 cli = ["uniffi/cli"]
+# Whole-database images in memory, for hosts without a file system (the
+# browser: web/bridge, docs/WEB.md "Durable storage").
+image = ["rusqlite/serialize"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -25,6 +28,10 @@ serde_json = "1"
 thiserror = "2"
 uniffi = "0.32"
 uuid = { version = "1", features = ["v4"] }
+
+# The browser has no OS random source; uuid takes it from crypto.getRandomValues.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { version = "1", features = ["v4", "js"] }
 
 [dev-dependencies]
 proptest = "1"

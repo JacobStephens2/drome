@@ -13,8 +13,9 @@ use crate::api::{
 };
 use crate::error::{DromeError, Result};
 use crate::events::{
-    self, CutoffChangedPayload, EventRow, GoalChangedPayload, PhotoDonePayload, ReadingPayload,
-    WaterAddPayload, WaterAdjustPayload, WorkoutPayload,
+    self, CutoffChangedPayload, DayBackfilledPayload, DayClosedPayload, EventRow, ExtraDonePayload,
+    GoalChangedPayload, PhotoDonePayload, ReadingPayload, RevokedPayload, WaterAddPayload,
+    WaterAdjustPayload, WorkoutPayload,
 };
 use crate::projections::Projection;
 use crate::time::{self, LocalInstant};
@@ -60,7 +61,13 @@ pub fn parse_snapshot(json: &str) -> Result<Snapshot> {
             snap.export_schema_version
         )));
     }
+    snap.challenge.created_at.check_storable()?;
     for e in &snap.events {
+        LocalInstant {
+            epoch_secs: e.logged_at_epoch,
+            tz_offset_secs: e.tz_offset_secs,
+        }
+        .check_storable()?;
         if e.uuid.trim().is_empty() {
             return Err(DromeError::InvalidArgument(
                 "snapshot event with empty uuid".into(),
@@ -155,10 +162,25 @@ pub fn validate_event_payload(id: &str, kind: &str, payload: &serde_json::Value)
                 ))
             })?;
         }
-        // day_backfilled payloads (flags only) are structurally validated by
-        // the pre-import Projection::build pass; a payload missing the
-        // `no_junk` key stays importable and inherits the day's `diet` flag
-        // (the legacy default — see events::DayBackfilledPayload).
+        // The projection parses the rest on every read, so one it cannot parse
+        // would make the whole store unreadable, exports included.
+        events::KIND_DAY_CLOSED => {
+            let p: DayClosedPayload = serde_json::from_value(payload.clone())?;
+            time::parse_date(&p.date)?;
+        }
+        // A payload missing the `no_junk` key stays valid and inherits the
+        // day's `diet` flag (the legacy default — events::DayBackfilledPayload).
+        events::KIND_DAY_BACKFILLED => {
+            let p: DayBackfilledPayload = serde_json::from_value(payload.clone())?;
+            time::parse_date(&p.date)?;
+        }
+        events::KIND_EXTRA_DONE => {
+            serde_json::from_value::<ExtraDonePayload>(payload.clone())?;
+        }
+        events::KIND_REVOKED => {
+            serde_json::from_value::<RevokedPayload>(payload.clone())?;
+        }
+        // diet_ok and no_junk_ok carry nothing that is read.
         _ => {}
     }
     Ok(())

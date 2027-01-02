@@ -1,0 +1,21 @@
+{
+  "name": "drome-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node build.mjs --serve",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/unit/*.test.mjs",
+    "test:browser": "node test/browser/run.mjs"
+  },
+  "dependencies": {
+    "@preact/signals": "2.12.0",
+    "preact": "11.3.0"
+  },
+  "devDependencies": {
+    "binaryen": "134.0.0",
+    "esbuild": "0.28.2",
+    "typescript": "7.1.2"
+  }
+}

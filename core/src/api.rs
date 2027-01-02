@@ -72,7 +72,7 @@ pub struct Challenge {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Deserialize)]
 pub struct NewChallenge {
     pub ruleset: RulesetKind,
     pub start_date: String,
@@ -102,7 +102,7 @@ pub struct ExtraDef {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Deserialize)]
 pub struct BackfilledDay {
     pub date: String,
     pub water: bool,
@@ -121,7 +121,7 @@ pub struct BackfilledDay {
 /// A core task `revoke_task` can un-complete. Workouts and water are
 /// deliberately NOT here: they already revoke entry-by-entry
 /// (`WorkoutEntry.event_uuid` / the `water_log` ledger + `revoke_event`).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum, Deserialize)]
 pub enum RevocableTask {
     Diet,
     NoJunk,
@@ -213,7 +213,7 @@ pub struct WeekExtraState {
     pub done_on_date: Option<String>,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct TodayState {
     pub date: String,
     /// Clamped to [1, length_days]; `out_of_range` carries the truth.
@@ -246,7 +246,7 @@ pub struct ChallengeSummary {
     pub length_days: u32,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct DayBrief {
     pub date: String,
     pub day_index: i64,
@@ -256,7 +256,7 @@ pub struct DayBrief {
     pub is_closed: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct DayBoardSnapshot {
     pub challenge: Challenge,
     pub today: TodayState,
@@ -267,14 +267,14 @@ pub struct DayBoardSnapshot {
     pub history: Option<Vec<DayBrief>>,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct ShareCardWorkout {
     pub duration_min: u32,
     pub outdoor: bool,
 }
 
 /// Share-card payload. Never carries photo refs or workout notes.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct ShareCardData {
     pub date: String,
     pub day_index: u32,
@@ -304,7 +304,7 @@ pub struct ShareCardData {
 /// clips instead of debiting later pours), so the two only diverge — the day
 /// reading higher, never lower — after a revoke has reordered history
 /// underneath a validated adjustment.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, Serialize)]
 pub struct WaterLogEntry {
     pub event_uuid: String,
     /// Positive for `water_add`, negative for `water_adjust`.
@@ -315,7 +315,7 @@ pub struct WaterLogEntry {
     pub retro: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record, Serialize)]
 pub struct LogResult {
     pub event_uuid: String,
     pub day_state: DayState,
@@ -387,7 +387,7 @@ impl DromeStore {
     }
 
     pub fn create_challenge(&self, cfg: NewChallenge) -> Result<Challenge, DromeError> {
-        cfg.created_at.wall_secs()?;
+        cfg.created_at.check_storable()?;
         validate_challenge_config(
             &cfg.start_date,
             cfg.length_days,
@@ -401,6 +401,11 @@ impl DromeStore {
         let id = Uuid::new_v4().to_string();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE challenge SET active = 0 WHERE active = 1", [])?;
+        // The stamps describe the previous challenge's settings. Kept, they
+        // would date this one's too early and a sync already on its way could
+        // bring the old challenge back; without them it counts from its own
+        // created_at (sync::config_stamp).
+        tx.execute("DELETE FROM config_meta", [])?;
         tx.execute(
             "INSERT INTO challenge (id, created_at_epoch, created_tz_offset_secs, ruleset,
                  start_date, length_days, day_cutoff_minutes, waking_start_minutes,
@@ -440,7 +445,7 @@ impl DromeStore {
         presets: Vec<ContainerPreset>,
         now: LocalInstant,
     ) -> Result<(), DromeError> {
-        now.wall_secs()?;
+        now.check_storable()?;
         for p in &presets {
             if p.id.trim().is_empty() || p.name.trim().is_empty() {
                 return Err(DromeError::InvalidArgument(
@@ -490,7 +495,7 @@ impl DromeStore {
         enabled: bool,
         now: LocalInstant,
     ) -> Result<(), DromeError> {
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = require_active(&tx)?;
@@ -515,7 +520,7 @@ impl DromeStore {
     /// `now` stamps the challenge config-LWW slot (the book lives on the
     /// challenge row — docs/PHASE2.md).
     pub fn set_current_book(&self, title: String, now: LocalInstant) -> Result<(), DromeError> {
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = require_active(&tx)?;
@@ -540,7 +545,7 @@ impl DromeStore {
                 "water goal ml must be in 1..={MAX_WATER_GOAL_ML}"
             )));
         }
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         // Atomic check-then-insert (see update_presets): a goal event must
         // never land under a challenge a concurrent reset just deleted.
@@ -577,7 +582,7 @@ impl DromeStore {
                 "day_cutoff_minutes must be in 0..=1439".into(),
             ));
         }
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         // Atomic check-then-insert (see set_water_goal): the change event must
         // never land under a challenge a concurrent reset just deleted.
@@ -598,7 +603,7 @@ impl DromeStore {
     /// Display-only config; safe to edit mid-challenge. `now` stamps the
     /// challenge config-LWW slot (docs/PHASE2.md).
     pub fn set_diet_description(&self, desc: String, now: LocalInstant) -> Result<(), DromeError> {
-        now.wall_secs()?;
+        now.check_storable()?;
         let trimmed = desc.trim();
         if trimmed.chars().count() > 500 {
             return Err(DromeError::InvalidArgument(
@@ -638,7 +643,7 @@ impl DromeStore {
                 "waking window must satisfy 0 <= start < end <= 1440".into(),
             ));
         }
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = require_active(&tx)?;
@@ -665,7 +670,7 @@ impl DromeStore {
     /// renumbers days; events keep the calendar dates they were logged on.
     pub fn set_start_date(&self, start_date: String, now: LocalInstant) -> Result<(), DromeError> {
         time::parse_date(&start_date)?;
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = require_active(&tx)?;
@@ -895,7 +900,7 @@ impl DromeStore {
 
     pub fn close_day(&self, date: String, now: LocalInstant) -> Result<DayState, DromeError> {
         let parsed = time::parse_date(&date)?;
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         // Atomic check-then-insert (see update_presets).
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -914,7 +919,7 @@ impl DromeStore {
     }
 
     pub fn revoke_event(&self, event_uuid: String, now: LocalInstant) -> Result<(), DromeError> {
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         // Atomic check-then-insert (see update_presets).
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -979,7 +984,7 @@ impl DromeStore {
         now: LocalInstant,
     ) -> Result<LogResult, DromeError> {
         let parsed = time::parse_date(&date)?;
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         // One IMMEDIATE transaction spans the projection read, the target
         // walk, and the revocation inserts (see update_presets): the events
@@ -1068,7 +1073,7 @@ impl DromeStore {
         days: Vec<BackfilledDay>,
         now: LocalInstant,
     ) -> Result<(), DromeError> {
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         // Atomic check-then-insert (see update_presets): the challenge and
         // extra defs validated here must still exist when the inserts land.
@@ -1532,6 +1537,26 @@ impl DromeStore {
     }
 }
 
+/// The whole database as bytes, for hosts that own persistence themselves
+/// (docs/WEB.md "Durable storage"). Not part of the UniFFI surface.
+#[cfg(feature = "image")]
+impl DromeStore {
+    /// Opens a store held in memory, from an earlier `image()` or empty.
+    /// A damaged image is an error, never a half-read store.
+    pub fn open_image(image: Option<&[u8]>) -> Result<Arc<Self>, DromeError> {
+        Ok(Arc::new(Self {
+            conn: Mutex::new(db::open_image(image)?),
+        }))
+    }
+
+    /// The database as it stands between transactions.
+    pub fn image(&self) -> Result<Vec<u8>, DromeError> {
+        let conn = self.lock()?;
+        let data = conn.serialize("main")?;
+        Ok(data.to_vec())
+    }
+}
+
 impl DromeStore {
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, DromeError> {
         self.conn
@@ -1571,7 +1596,7 @@ impl DromeStore {
         effective_date: Option<String>,
         options: LogWriteOptions,
     ) -> Result<LogResult, DromeError> {
-        now.wall_secs()?;
+        now.check_storable()?;
         let mut conn = self.lock()?;
         // ONE IMMEDIATE transaction spans the precondition read (active
         // challenge + pre projection) and the insert. The widget process

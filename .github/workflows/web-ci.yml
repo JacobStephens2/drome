@@ -1,0 +1,148 @@
+name: web-ci
+
+# Drome in the browser (docs/WEB.md). The site's built files are committed,
+# because the host serves deploy/web as it is, so this also checks that they
+# are what this source builds.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "core/**"
+      - "server/**"
+      - "deploy/web/**"
+      - "ios/Drome/Assets.xcassets/**"
+      - ".github/workflows/web-ci.yml"
+  pull_request:
+    paths:
+      - "web/**"
+      - "core/**"
+      - "server/**"
+      - "deploy/web/**"
+      - "ios/Drome/Assets.xcassets/**"
+      - ".github/workflows/web-ci.yml"
+
+permissions:
+  contents: read
+
+env:
+  # The versions the committed core was built with (web/README.md).
+  CORE_RUST: "1.100.1"
+  WASM_BINDGEN: "0.2.132"
+
+jobs:
+  # The compiled core differs by a few bytes from one version of clang to the
+  # next, so it is not compared byte for byte. Instead: it names the source it
+  # was built from, that source still builds here, the JavaScript half is the
+  # same to the byte, and 2,600 calls get the same answers from the committed
+  # core as from drome-core built for this machine.
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.CORE_RUST }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "web/bridge -> ../../core/target"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - name: Format
+        working-directory: web/bridge
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: web/bridge
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        working-directory: web/bridge
+        run: cargo test --locked
+      - name: Install wasm-bindgen
+        run: |
+          wasm-bindgen --version | grep -qF "$WASM_BINDGEN" ||
+            cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --force
+      - name: Build the core
+        run: env WASM_BINDGEN=wasm-bindgen OUT="$RUNNER_TEMP/core" ./build-core.sh
+      - name: The committed core is current
+        run: |
+          if ! diff "$RUNNER_TEMP/core/source.sha256" src/core/generated/source.sha256 ||
+            ! diff "$RUNNER_TEMP/core/core.js" src/core/generated/core.js; then
+            echo "::error::core/ or web/bridge changed after the browser's core was built. Run web/build-core.sh, then node web/build.mjs, and commit both (or take them from this run's drome-web-core artifact)."
+            exit 1
+          fi
+      - name: It answers like the phones' core
+        run: |
+          (cd bridge && cargo build --locked --example replay)
+          node test/core/replay.mjs
+          CORE="$RUNNER_TEMP/core" node test/core/replay.mjs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: drome-web-core
+          path: ${{ runner.temp }}/core
+          if-no-files-found: ignore
+
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      # The browser tests talk to a real drome-server.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> core/target"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Season text
+        run: node src/seasons/check.mjs
+      - name: Unit tests
+        run: npm test
+      - name: The committed site is current
+        run: |
+          node build.mjs
+          if [ -n "$(git status --porcelain ../deploy/web)" ]; then
+            git status --short ../deploy/web
+            echo "::error::deploy/web is not what web/ builds. Run node web/build.mjs and commit deploy/web."
+            exit 1
+          fi
+      - name: Site pages
+        run: node --test ../tests/deploy/site.test.js
+      - name: Install browsers
+        id: browsers
+        run: |
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium firefox webkit
+      - name: Build the server the tests use
+        working-directory: server
+        run: cargo build -p drome-server
+      - name: Browser tests
+        run: npm run test:browser
+        env:
+          KILLS: "150" # Times each of three browsers is killed while logging.
+      - name: Offline and updates in Firefox
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: BROWSER=firefox npm run test:browser offline
+      - name: Offline and updates in WebKit
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: BROWSER=webkit npm run test:browser offline

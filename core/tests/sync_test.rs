@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use drome_core::{
     BackfilledDay, DromeStore, LocalInstant, NewChallenge, RulesetKind, SyncOutcome,
-    SyncResponseChanges, JOB_EXTRA_ID,
+    SyncResponseChanges, WireEvent, JOB_EXTRA_ID,
 };
 use tempfile::TempDir;
 
@@ -946,4 +946,117 @@ fn delayed_conflict_response_preserves_newer_winner_config() {
         .apply_sync_response(first_request.local_context, old_response)
         .unwrap();
     assert_eq!(book(&loser), "The newer book");
+}
+
+/// Starting the next challenge while a sync of the last one is on its way:
+/// the answer, stamped by an edit made earlier, must not bring the old one back.
+#[test]
+fn a_new_challenge_outlives_an_answer_already_on_its_way() {
+    let (_dir, store) = store_a();
+    store
+        .set_current_book("Dune".into(), at("2026-09-04", 8, 0))
+        .expect("edit the old challenge");
+    let on_its_way = store.prepare_sync(CTX.into(), 500).expect("prepare");
+
+    let next = store
+        .create_challenge(challenge_cfg("2026-09-05", at("2026-09-05", 8, 0)))
+        .expect("the next challenge");
+    let stamped = store.prepare_sync(CTX.into(), 500).expect("prepare");
+    let config: serde_json::Value = serde_json::from_str(&stamped.config_json).unwrap();
+    assert_eq!(config["challenge"]["challenge"]["id"], next.id.as_str());
+    assert_eq!(
+        config["challenge"]["updated_at_epoch"],
+        at("2026-09-05", 8, 0).epoch_secs
+    );
+
+    apply_config(&store, on_its_way.config_json);
+    let active = store.active_challenge().expect("read").expect("active");
+    assert_eq!(active.id, next.id);
+}
+
+/// Every read parses these, so one bad event would lock a person out of all
+/// their days. The whole answer is refused and the store stays readable.
+#[test]
+fn a_malformed_synced_event_is_refused_and_the_store_stays_readable() {
+    let (_dir, store) = store_a();
+    let challenge_id = store.active_challenge().unwrap().unwrap().id;
+    let now = at("2026-07-04", 12, 0);
+    for (kind, payload) in [
+        ("day_closed", "{}"),
+        ("day_closed", r#"{"date":"nope"}"#),
+        ("day_closed", "null"),
+        ("day_backfilled", r#"{"date":"2026-07-01"}"#),
+        ("extra_done", "{}"),
+        ("revoked", r#"{"event_uuid":7}"#),
+        ("workout", r#"{"duration_min":45}"#),
+    ] {
+        let prepared = store.prepare_sync(CTX.into(), 500).expect("prepare");
+        let mut response = config_response(prepared.config_json);
+        response.events = vec![WireEvent {
+            uuid: "bad-1".into(),
+            challenge_id: challenge_id.clone(),
+            logged_at_epoch: now.epoch_secs,
+            tz_offset_secs: TZ,
+            effective_date: None,
+            kind: kind.into(),
+            payload_json: payload.into(),
+            schema_version: 1,
+        }];
+        let refused = store.apply_sync_response(prepared.local_context, response);
+        assert!(refused.is_err(), "{kind} {payload}");
+        store.day_board_snapshot(now, true).expect("board");
+        store.export_json(now).expect("export");
+    }
+}
+
+/// The first instants chrono cannot give a day to, either way. Stored, one of
+/// them made every later read fail, whatever date it was logged for.
+#[test]
+fn an_instant_no_clock_shows_is_refused_everywhere() {
+    let (_dir, store) = store_a();
+    let challenge = store.active_challenge().unwrap().unwrap();
+    let real = at("2026-07-04", 12, 0);
+    for epoch_secs in [8_210_266_876_800, -8_334_601_228_801, i64::MAX, i64::MIN] {
+        let never = LocalInstant {
+            epoch_secs,
+            tz_offset_secs: 0,
+        };
+        assert!(store.set_water_goal(4_000, never).is_err());
+        assert!(store.set_day_cutoff(200, never).is_err());
+        assert!(store.revoke_event("x".into(), never).is_err());
+
+        let prepared = store.prepare_sync(CTX.into(), 500).expect("prepare");
+        let mut event = config_response(prepared.config_json.clone());
+        event.events = vec![WireEvent {
+            uuid: "far".into(),
+            challenge_id: challenge.id.clone(),
+            logged_at_epoch: epoch_secs,
+            tz_offset_secs: 0,
+            effective_date: Some("2026-07-04".into()),
+            kind: "diet_ok".into(),
+            payload_json: "{}".into(),
+            schema_version: 2,
+        }];
+        assert!(store
+            .apply_sync_response(prepared.local_context.clone(), event)
+            .is_err());
+
+        let mut config: serde_json::Value = serde_json::from_str(&prepared.config_json).unwrap();
+        config["challenge"]["updated_at_epoch"] = (real.epoch_secs + 9).into();
+        config["challenge"]["challenge"]["created_at"]["epoch_secs"] = epoch_secs.into();
+        assert!(store
+            .apply_sync_response(prepared.local_context, config_response(config.to_string()))
+            .is_err());
+
+        let (_other_dir, other) = open_store();
+        assert!(other
+            .create_challenge(challenge_cfg("2026-07-04", never))
+            .is_err());
+        let mut backup: serde_json::Value =
+            serde_json::from_str(&store.export_json(real).unwrap()).unwrap();
+        backup["challenge"]["created_at"]["epoch_secs"] = epoch_secs.into();
+        assert!(other.import_json(backup.to_string()).is_err());
+
+        store.export_json(real).expect("still readable");
+    }
 }

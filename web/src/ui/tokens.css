@@ -1,0 +1,75 @@
+/* Design tokens (docs/ARCHITECTURE.md, ios/Drome/DesignSystem.swift). Views use
+   these variables only; no colour literals outside this file. */
+:root {
+  color-scheme: light dark;
+  --sand: #f3ead8;
+  --ink: #292524;
+  --clay: #c2410c;
+  --camel: #b45309;
+  --oasis: #0e7490;
+  --done: #15803d;
+  --miss: #b91c1c;
+  /* The same meanings as small text or icons: 4.5:1 on sand in both themes. */
+  --clay-text: #b33a09;
+  --camel-text: #9a4707;
+  --done-text: #14713a;
+  --miss-text: #b91c1c;
+  --on-accent: #ffffff;
+  --raised: #fbf6ec;
+  --scrim: rgb(28 25 23 / 0.45);
+  /* A camera reads dark on light, in both themes. */
+  --qr-ink: #1c1917;
+  --qr-paper: #ffffff;
+  --shadow: 0 2px 10px rgb(0 0 0 / 0.12);
+
+  /* The share card is a fixed picture: the light desert in both themes. */
+  --card-sand: #f3ead8;
+  --card-ink: #292524;
+  --card-clay: #c2410c;
+  --card-camel: #b45309;
+  --card-done: #15803d;
+
+  --xs: 4px;
+  --s: 8px;
+  --m: 16px;
+  --l: 24px;
+  --xl: 32px;
+  --tap: 44px;
+
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  --snappy: cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --sand: #1c1917;
+    --ink: #ede3d1;
+    --oasis: #22d3ee;
+    --clay-text: #fb8a57;
+    --camel-text: #e59a4c;
+    --done-text: #58c07d;
+    --miss-text: #f58a8a;
+    --raised: #28231f;
+    --scrim: rgb(0 0 0 / 0.6);
+  }
+}
+/* The end-of-day moment always happens at night, whatever the theme. */
+.night {
+  color-scheme: dark;
+  --sand: #1c1917;
+  --ink: #ede3d1;
+  --oasis: #22d3ee;
+  --clay-text: #fb8a57;
+  --camel-text: #e59a4c;
+  --done-text: #58c07d;
+  --miss-text: #f58a8a;
+  --raised: #28231f;
+}
+/* `opacity(0.6)` of ink, the way the iPhone screens write it: ink(60). */
+:root, .night {
+  --ink-75: color-mix(in srgb, var(--ink) 80%, var(--sand));
+  --ink-60: color-mix(in srgb, var(--ink) 72%, var(--sand));
+  --ink-25: color-mix(in srgb, var(--ink) 25%, transparent);
+  --ink-10: color-mix(in srgb, var(--ink) 10%, transparent);
+  --ink-06: color-mix(in srgb, var(--ink) 6%, transparent);
+  --ink-05: color-mix(in srgb, var(--ink) 5%, transparent);
+}

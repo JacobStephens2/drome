@@ -11,3 +11,6 @@
 [workspace]
 resolver = "2"
 members = ["core", "server"]
+# web/bridge is its own workspace: it targets the browser and must not take
+# part in the server image's locked build (docs/WEB.md).
+exclude = ["web/bridge"]

@@ -3,10 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Drome — a free, local-first 75-day challenge tracker for iOS</title>
-<meta name="description" content="Drome is a free, local-first iOS tracker for 75-day challenges. Opt-in sync, no ads, no analytics. Fill Jerome the camel as you drink.">
+<title>Drome — a free 75-day challenge tracker in your browser</title>
+<meta name="description" content="Drome is a free, local-first tracker for 75-day challenges. It runs in your browser: nothing to install, no account. Fill Jerome the camel as you drink.">
 <meta property="og:title" content="Drome">
-<meta property="og:description" content="A free, local-first iOS tracker for 75-day challenges.">
+<meta property="og:description" content="A free, local-first tracker for 75-day challenges. Day 1 starts in your browser.">
+<meta property="og:image" content="https://drome.day/app/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
 <meta property="og:url" content="https://drome.day">
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%90%AA%3C/text%3E%3C/svg%3E">
@@ -51,7 +55,8 @@
   .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
 
   /* header */
-  header { padding: 28px 0 0; display: flex; justify-content: space-between; align-items: baseline; }
+  header.wrap { padding-top: 28px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; }
   .brand {
     font-weight: 900;
     font-size: 1.35rem;
@@ -77,7 +82,7 @@
     grid-template-columns: 1.15fr 0.85fr;
     gap: 40px;
     align-items: center;
-    padding: 84px 0 72px;
+    padding-block: 84px 72px;
   }
   h1 {
     font-weight: 900;
@@ -113,13 +118,11 @@
   .btn-primary:hover { background: var(--camel); }
   .btn-ghost { color: var(--ink); border: 1.5px solid var(--line); background: var(--card); }
   .btn-ghost:hover { border-color: var(--clay); color: var(--clay); }
-  .soon {
-    font-size: 0.8rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.09em;
-    color: var(--ink-soft);
-  }
+  .cta-note { margin-top: 14px; font-size: 0.95rem; font-weight: 600; color: var(--ink-soft); }
+  .testers { margin-top: 30px; font-size: 0.85rem; color: var(--ink-soft); max-width: 46ch; }
+  .testers a { color: var(--ink); font-weight: 600; text-decoration: none; border-bottom: 1.5px solid var(--line); }
+  .testers a:hover { color: var(--clay); border-bottom-color: var(--clay); }
+  a:focus-visible { outline: 3px solid var(--oasis); outline-offset: 3px; border-radius: 4px; }
 
   /* Jerome */
   .jerome-stage { display: flex; flex-direction: column; align-items: center; gap: 14px; }
@@ -161,7 +164,7 @@
   }
 
   /* features */
-  section { padding: 76px 0 8px; }
+  section.wrap { padding-block: 76px 8px; }
   h2 {
     font-weight: 900;
     letter-spacing: -0.03em;
@@ -255,6 +258,8 @@
   .promise h2 { margin-bottom: 18px; }
   .promise p { max-width: 62ch; color: var(--ink-soft); }
   .promise p strong { color: var(--ink); }
+  .promise .plain { color: var(--ink); font-weight: 600; text-decoration: none; border-bottom: 1.5px solid var(--line); }
+  .promise .plain:hover { color: var(--clay); border-bottom-color: var(--clay); }
   .promise .zeroes {
     margin-top: 26px;
     display: flex;
@@ -280,16 +285,14 @@
 
   @media (max-width: 760px) {
     .wrap { padding-inline: 32px; }
-    .hero { grid-template-columns: 1fr; padding-block: 56px 48px; text-align: left; }
+    .hero { grid-template-columns: 1fr; gap: 28px; padding-block: 32px 48px; text-align: left; }
     .jerome-stage { order: -1; }
+    .jerome { width: min(230px, 62vw); }
     .steps-grid { grid-template-columns: 1fr; gap: 26px; }
     .grid { grid-template-columns: 1fr; }
     .promise { padding: 32px 24px; }
   }
 </style>
-  <!-- Umami (self-hosted) -->
-  <script defer src="https://analytics.stephens.page/script.js" data-website-id="e0c5f107-1727-4190-978d-6d64aef3724b" data-domains="drome.day"></script>
-  <script defer src="https://analytics.stephens.page/recorder.js" data-website-id="e0c5f107-1727-4190-978d-6d64aef3724b"></script>
 </head>
 <body>
 
@@ -305,11 +308,12 @@
   <div class="wrap hero">
     <div>
       <h1><span class="days">75</span> days.<br>One camel.</h1>
-      <p class="lede"><strong>Drome</strong> is a free, local-first iOS tracker for 75-day challenges.</p>
+      <p class="lede"><strong>Drome</strong> is a free, local-first tracker for 75-day challenges, right in your browser.</p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://testflight.apple.com/join/WrmejET1">Join on TestFlight</a>
-        <span class="soon">App Store — coming soon</span>
+        <a class="btn btn-primary" href="/app/">Start in your browser</a>
       </div>
+      <p class="cta-note">Free, nothing to install, no account.</p>
+      <p class="testers">Testing the iPhone app? <a href="https://testflight.apple.com/join/WrmejET1">Join on TestFlight</a>. If an older Drome is on your phone, don’t delete it until you’ve made a backup and saved your progress photos: they live only on that phone, and a backup file doesn’t include them.</p>
     </div>
     <figure class="jerome-stage">
       <img class="jerome" src="/melissa-jerome.svg" alt="Jerome the camel, based on Melissa's drawing, filling with water">
@@ -320,10 +324,10 @@
   <div class="strip" aria-hidden="true">
     <div class="ticker-track">
       <div class="ticker-group">
-        <span><b>local-first</b></span><span><b>opt-in</b> sync</span><span><b>0</b> analytics</span><span><b>0</b> ads</span><span><b>free</b></span><span><b>75</b> days</span><span><b>1</b> camel</span>
+        <span><b>local-first</b></span><span><b>opt-in</b> sync</span><span><b>0</b> trackers</span><span><b>0</b> ads</span><span><b>free</b></span><span><b>75</b> days</span><span><b>1</b> camel</span>
       </div>
       <div class="ticker-group">
-        <span><b>local-first</b></span><span><b>opt-in</b> sync</span><span><b>0</b> analytics</span><span><b>0</b> ads</span><span><b>free</b></span><span><b>75</b> days</span><span><b>1</b> camel</span>
+        <span><b>local-first</b></span><span><b>opt-in</b> sync</span><span><b>0</b> trackers</span><span><b>0</b> ads</span><span><b>free</b></span><span><b>75</b> days</span><span><b>1</b> camel</span>
       </div>
     </div>
   </div>
@@ -377,8 +381,8 @@
       </div>
       <div class="card">
         <span class="num">04</span>
-        <h3>Widget quick-add</h3>
-        <p>Log water from your home screen without opening the app. Jerome fills right on the widget.</p>
+        <h3>With your friends</h3>
+        <p>Send a link and they’re on Day 1. A group sees whether each task is done or not done. Never amounts, notes or photos.</p>
       </div>
       <div class="card">
         <span class="num">05</span>
@@ -394,11 +398,11 @@
 
     <div class="promise" id="local-first">
       <div class="kicker">Local-first</div>
-      <h2>Your 75 days stay on your phone</h2>
-      <p>Drome is <strong>local-first - no ads, no analytics, no tracking</strong>. Everything - logs, progress photos, history - lives in a local database on your device; accounts and sync are opt-in, never required. Export and back up whenever you want; nothing leaves unless you send it.</p>
+      <h2>Your 75 days stay on your device</h2>
+      <p>Drome is <strong>local-first - no ads, no trackers, no third parties watching</strong>. Everything - logs, progress photos, history - lives in your own browser; it works offline, and accounts and sync are opt-in, never required. Join a group and your friends see done or not done. Photos never leave your device, whatever you turn on. We count how many people start each day, never who. <a class="plain" href="/privacy/">Read exactly what goes where</a>.</p>
       <div class="zeroes">
-        <div><b>0</b><span>bytes collected</span></div>
-        <div><b>0</b><span>third-party SDKs</span></div>
+        <div><b>0</b><span>trackers</span></div>
+        <div><b>0</b><span>third-party requests</span></div>
         <div><b>100%</b><span>on-device by default</span></div>
       </div>
     </div>

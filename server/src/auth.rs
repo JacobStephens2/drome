@@ -4,9 +4,9 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use rand::{Rng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -14,10 +14,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
+use crate::group_pass::GroupPass;
 use crate::AppState;
 
 /// Sessions live 30 days; a refresh rotates both tokens and resets the clock.
 const SESSION_TTL_SECS: i64 = 30 * 24 * 3_600;
+/// Sessions one account keeps, newest first. A guest key opens a new one as
+/// often as its holder likes.
+const MAX_SESSIONS: i64 = 20;
 
 /// Email OTP limits for code expiry, per-code failures, resend, and the
 /// longer per-address failure window (docs/PHASE2.md "Auth").
@@ -652,32 +656,7 @@ pub async fn attach_account_link(
 
     let tx = redeem_email_code(tx, &email, code, now)?;
 
-    let identity = format!("email:{email}");
-    let owner: Option<i64> = tx
-        .query_row(
-            "SELECT account_id FROM account_identity WHERE identity = ?1",
-            params![identity],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(ApiError::internal)?;
-    if owner.is_some_and(|owner| owner != account_id) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "identity_already_linked",
-            "this email is its own account; use export and restore to move data",
-        ));
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO account_identity (identity, account_id) VALUES (?1, ?2)",
-        params![identity, account_id],
-    )
-    .map_err(ApiError::internal)?;
-    tx.execute(
-        "UPDATE account SET email = ?1 WHERE id = ?2",
-        params![email, account_id],
-    )
-    .map_err(ApiError::internal)?;
+    link_email_identity(&tx, account_id, &email)?;
     tx.execute(
         "DELETE FROM account_link_code WHERE code_hash = ?1",
         params![hash_token(&link_code)],
@@ -688,7 +667,302 @@ pub async fn attach_account_link(
     Ok(Json(response))
 }
 
-/// Inserts a fresh session for `account_id` and returns its tokens.
+/// Points a proven email at `account_id`. 409 when it already belongs to
+/// another account; the caller then drops its transaction, which also puts the
+/// redeemed code back.
+fn link_email_identity(conn: &Connection, account_id: i64, email: &str) -> Result<(), ApiError> {
+    let identity = format!("email:{email}");
+    let owner = identity_owner(conn, &identity)?;
+    if owner.is_some_and(|owner| owner != account_id) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "identity_already_linked",
+            "this email is its own account; use export and restore to move data",
+        ));
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO account_identity (identity, account_id) VALUES (?1, ?2)",
+        params![identity, account_id],
+    )
+    .map_err(ApiError::internal)?;
+    conn.execute(
+        "UPDATE account SET email = ?1 WHERE id = ?2",
+        params![email, account_id],
+    )
+    .map_err(ApiError::internal)?;
+    Ok(())
+}
+
+fn identity_owner(conn: &Connection, identity: &str) -> Result<Option<i64>, ApiError> {
+    conn.query_row(
+        "SELECT account_id FROM account_identity WHERE identity = ?1",
+        params![identity],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(ApiError::internal)
+}
+
+/// `POST /v1/account/email` — attach a proven email to the signed-in account,
+/// so a guest can reach the same days from any device (docs/WEB.md).
+///
+/// A 409 leaves the code unspent: the client can offer to sign in to the
+/// account that owns the address with the same code.
+///
+/// An account that already has a real identity needs a recent sign-in, like
+/// `issue_account_link_code`: otherwise a stolen bearer token could add an
+/// address of its own and keep the account. A guest has nothing to sign in
+/// with, so any live guest session will do.
+pub(crate) async fn attach_email(
+    State(state): State<AppState>,
+    Extension(account): Extension<Account>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Json(req): Json<EmailVerifyBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let email = normalize_email(&req.email)
+        .ok_or_else(|| ApiError::bad_request("enter a valid email address"))?;
+    let code = req.code.trim();
+    if code.is_empty() {
+        return Err(ApiError::bad_request("enter the code from your email"));
+    }
+    let now = state.now_epoch();
+
+    let was_guest = {
+        let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+        let tx = conn.transaction().map_err(ApiError::internal)?;
+        // The account may have been deleted since the middleware ran.
+        load_account(&tx, account.id)?;
+        let already_mine = identity_owner(&tx, &format!("email:{email}"))? == Some(account.id);
+        let was_guest = is_guest_only(&tx, account.id)?;
+        if !was_guest && !already_mine && session.created_at_epoch <= now - RECENT_AUTH_WINDOW_SECS
+        {
+            return Err(ApiError::unauthorized(
+                "recent_auth_required",
+                "sign in again before adding another email",
+            ));
+        }
+        let tx = redeem_email_code(tx, &email, code, now)?;
+        link_email_identity(&tx, account.id, &email)?;
+        tx.commit().map_err(ApiError::internal)?;
+        was_guest
+    };
+    // A guest was never announced. The first email makes it an account the
+    // operator hears about, once: from here on it is no longer guest-only.
+    if was_guest {
+        state.notify_signup(Some(&email));
+    }
+    Ok(Json(serde_json::json!({
+        "account_id": account.id,
+        "email": email,
+    })))
+}
+
+/// True when nothing but guest keys leads to this account.
+pub(crate) fn is_guest_only(conn: &Connection, account_id: i64) -> Result<bool, ApiError> {
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM account_identity
+         WHERE account_id = ?1 AND identity NOT LIKE 'guest:%')",
+        params![account_id],
+        |r| r.get(0),
+    )
+    .map_err(ApiError::internal)
+}
+
+// --- guests (docs/WEB.md "Server additions") --------------------------------
+
+const GUEST_COOKIE: &str = "drome_guest";
+/// 32 random bytes in unpadded base64url.
+const GUEST_KEY_LEN: usize = 43;
+/// 400 days, the longest a browser will keep a cookie.
+const GUEST_COOKIE_MAX_AGE_SECS: i64 = 34_560_000;
+
+#[derive(Deserialize)]
+pub struct GuestAuthRequest {
+    pub guest_key: String,
+}
+
+#[derive(Serialize)]
+struct GuestRecoverResponse {
+    #[serde(flatten)]
+    session: AuthResponse,
+    guest_key: String,
+    /// The address this person added, so the app can show how they sign in.
+    email: Option<String>,
+}
+
+fn valid_guest_key(key: &str) -> bool {
+    key.len() == GUEST_KEY_LEN
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn guest_identity(key: &str) -> String {
+    format!("guest:{}", hash_token(key))
+}
+
+/// `POST /v1/auth/guest` — get or create the account behind a random key the
+/// browser made. No email, no name, no signup notification.
+pub(crate) async fn guest_auth(
+    State(state): State<AppState>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(req): Json<GuestAuthRequest>,
+) -> Result<Response, ApiError> {
+    if !valid_guest_key(&req.guest_key) {
+        return Err(ApiError::bad_request(
+            "guest_key must be 32 random bytes in base64url",
+        ));
+    }
+    let identity = guest_identity(&req.guest_key);
+    let now = state.now_epoch();
+    let session = {
+        let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+        let tx = conn.transaction().map_err(ApiError::internal)?;
+        let account_id = match identity_owner(&tx, &identity)? {
+            Some(account_id) => account_id,
+            None => {
+                // Only a NEW account costs anything here, so a classroom that
+                // reloads the page doesn't use up its own allowance.
+                state.check_guest_creation_rate_limit(ip)?;
+                tx.execute(
+                    "INSERT INTO account (apple_sub, email, created_at_epoch)
+                     VALUES (?1, NULL, ?2)",
+                    params![identity, now],
+                )
+                .map_err(ApiError::internal)?;
+                let account_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO account_identity (identity, account_id) VALUES (?1, ?2)",
+                    params![identity, account_id],
+                )
+                .map_err(ApiError::internal)?;
+                account_id
+            }
+        };
+        let session = issue_session(&tx, account_id, now)?;
+        tx.commit().map_err(ApiError::internal)?;
+        session
+    };
+    guest_response(
+        guest_cookie(&state, Some(&req.guest_key)),
+        Json(session).into_response(),
+    )
+}
+
+/// Refuses anything but a JSON request. These two routes act on the cookie
+/// alone, and JSON is what a form on another site can't send.
+fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if is_json {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "json_required",
+        "send this as application/json",
+    ))
+}
+
+/// `POST /v1/auth/guest/recover` — the browser lost its storage but kept the
+/// cookie: hand back a session and the key. 204 when there is nothing to
+/// recover. Never creates an account.
+pub async fn guest_recover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_json(&headers)?;
+    let nothing = || StatusCode::NO_CONTENT.into_response();
+    let Some(cookie) = guest_cookie_value(&headers) else {
+        return Ok(nothing());
+    };
+    let now = state.now_epoch();
+    let session = if valid_guest_key(&cookie) {
+        let conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+        match identity_owner(&conn, &guest_identity(&cookie))? {
+            Some(account_id) => {
+                let email: Option<String> = conn
+                    .query_row(
+                        "SELECT email FROM account WHERE id = ?1",
+                        params![account_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(ApiError::internal)?;
+                Some((issue_session(&conn, account_id, now)?, email))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    match session {
+        Some((session, email)) => guest_response(
+            // Starts the cookie's 400 days again.
+            guest_cookie(&state, Some(&cookie)),
+            Json(GuestRecoverResponse {
+                session,
+                guest_key: cookie,
+                email,
+            })
+            .into_response(),
+        ),
+        // The account is gone, so the cookie leads nowhere: drop it.
+        None => guest_response(guest_cookie(&state, None), nothing()),
+    }
+}
+
+/// `POST /v1/auth/guest/forget` — clear the cookie. The account stays.
+pub async fn guest_forget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_json(&headers)?;
+    guest_response(
+        guest_cookie(&state, None),
+        StatusCode::NO_CONTENT.into_response(),
+    )
+}
+
+/// The `Set-Cookie` value holding `key`, or clearing the cookie.
+fn guest_cookie(state: &AppState, key: Option<&str>) -> String {
+    let secure = if state.insecure_cookies {
+        ""
+    } else {
+        " Secure;"
+    };
+    let max_age = key.map_or(0, |_| GUEST_COOKIE_MAX_AGE_SECS);
+    format!(
+        "{GUEST_COOKIE}={}; HttpOnly;{secure} SameSite=Strict; Path=/v1/auth/guest; Max-Age={max_age}",
+        key.unwrap_or("")
+    )
+}
+
+fn guest_response(cookie: String, mut response: Response) -> Result<Response, ApiError> {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).map_err(ApiError::internal)?,
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+fn guest_cookie_value(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, value)| *name == GUEST_COOKIE && !value.is_empty())
+        .map(|(_, value)| value.to_owned())
+}
+
+/// Inserts a fresh session for `account_id` and returns its tokens. Clears out
+/// expired sessions, and the account's oldest past `MAX_SESSIONS`.
 fn issue_session(
     conn: &rusqlite::Connection,
     account_id: i64,
@@ -708,6 +982,19 @@ fn issue_session(
             now,
             expires_at
         ],
+    )
+    .map_err(ApiError::internal)?;
+    conn.execute(
+        "DELETE FROM session WHERE expires_at_epoch <= ?1",
+        params![now],
+    )
+    .map_err(ApiError::internal)?;
+    // By expiry, so a device that keeps refreshing an old session keeps it.
+    conn.execute(
+        "DELETE FROM session WHERE account_id = ?1 AND id NOT IN (
+             SELECT id FROM session WHERE account_id = ?1
+             ORDER BY expires_at_epoch DESC, id DESC LIMIT ?2)",
+        params![account_id, MAX_SESSIONS],
     )
     .map_err(ApiError::internal)?;
     Ok(AuthResponse {
@@ -768,10 +1055,37 @@ pub async fn require_auth(
 /// unthrottled anonymous caller is a cheap DoS. Runs before the handler.
 pub async fn public_auth_rate_limit(
     State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let ip = client_ip(&req, state.trusted_proxy_ip);
+    state.check_auth_ip_rate_limit(ip)?;
+    req.extensions_mut().insert(ClientIp(ip));
+    Ok(next.run(req).await)
+}
+
+/// The caller's address as `client_ip` resolved it, for handlers with a limit
+/// of their own. Used for rate limiting only; never stored or logged.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClientIp(pub Option<IpAddr>);
+
+/// Per-IP rate limit for the public read routes (invites, web config).
+pub async fn public_read_rate_limit(
+    State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    state.check_auth_ip_rate_limit(client_ip(&req, state.trusted_proxy_ip))?;
+    state.check_public_ip_rate_limit(client_ip(&req, state.trusted_proxy_ip))?;
+    Ok(next.run(req).await)
+}
+
+/// Per-IP rate limit for `POST /v1/count`.
+pub async fn count_rate_limit(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    state.check_count_ip_rate_limit(client_ip(&req, state.trusted_proxy_ip))?;
     Ok(next.run(req).await)
 }
 
@@ -830,11 +1144,12 @@ pub fn load_account(conn: &rusqlite::Connection, account_id: i64) -> Result<Acco
 
 /// `DELETE /v1/account` — wipes the account and everything owned by it
 /// (events, config, sessions, memberships, entitlement). Local data is
-/// untouched; this is the App Store account-deletion requirement.
+/// untouched; this is the App Store account-deletion requirement. Guest keys
+/// are identities like any other, and the response clears the guest cookie.
 pub async fn delete_account(
     State(state): State<AppState>,
     Extension(account): Extension<Account>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
     // ALL of it in ONE transaction: a mid-way failure must leave the account
     // fully intact, never half-deleted-but-still-present (the user asked to be
@@ -842,6 +1157,29 @@ pub async fn delete_account(
     // and a privacy failure). Without the tx, each autocommitted delete lands
     // before a later FK failure, stranding exactly that state.
     let tx = conn.transaction().map_err(ApiError::internal)?;
+    remove_account(&tx, account.id, &state.group_pass)?;
+    tx.commit().map_err(ApiError::internal)?;
+    state.presence.forget(account.id);
+    guest_response(
+        guest_cookie(&state, None),
+        StatusCode::NO_CONTENT.into_response(),
+    )
+}
+
+/// Deletes the account and everything that belongs to it. Call it inside a
+/// transaction.
+fn remove_account(conn: &Connection, account_id: i64, pass: &GroupPass) -> Result<(), ApiError> {
+    // Groups that are about to have a free seat.
+    let left_groups: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT group_id FROM membership WHERE account_id = ?1")
+            .map_err(ApiError::internal)?;
+        let rows = stmt
+            .query_map(params![account_id], |r| r.get(0))
+            .map_err(ApiError::internal)?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(ApiError::internal)?
+    };
     // Child rows first (all reference account(id)). Memberships go BEFORE the
     // group cleanup below so group emptiness reflects this account's departure.
     for sql in [
@@ -850,43 +1188,87 @@ pub async fn delete_account(
         "DELETE FROM session WHERE account_id = ?1",
         "DELETE FROM nudge WHERE from_account = ?1 OR to_account = ?1",
         "DELETE FROM membership WHERE account_id = ?1",
+        "DELETE FROM group_waiting WHERE account_id = ?1",
         "DELETE FROM entitlement WHERE account_id = ?1",
         "DELETE FROM account_link_code WHERE account_id = ?1",
         "DELETE FROM account_identity WHERE account_id = ?1",
     ] {
-        tx.execute(sql, params![account.id])
+        conn.execute(sql, params![account_id])
             .map_err(ApiError::internal)?;
+    }
+    // Each seat given up goes to whoever has waited longest.
+    for group_id in &left_groups {
+        crate::groups::admit_waiting(conn, group_id, pass)?;
     }
     // Groups the account was the LAST member of are now empty: delete them (and
     // any nudges that referenced them) so no orphan rows survive.
-    tx.execute(
+    conn.execute(
         "DELETE FROM nudge WHERE group_id NOT IN (SELECT DISTINCT group_id FROM membership)",
         [],
     )
     .map_err(ApiError::internal)?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM groups WHERE id NOT IN (SELECT DISTINCT group_id FROM membership)",
+        [],
+    )
+    .map_err(ApiError::internal)?;
+    conn.execute(
+        "DELETE FROM group_waiting WHERE group_id NOT IN (SELECT id FROM groups)",
         [],
     )
     .map_err(ApiError::internal)?;
     // A group the account CREATED but that still has other members MUST survive
     // — yet groups.created_by_account is `NOT NULL REFERENCES account(id)`, so
     // that dangling creator reference would make `DELETE FROM account` fail the
-    // foreign-key check. Reassign the creator to a remaining member (every
+    // foreign-key check. Hand it to the longest-standing member (every
     // surviving group has one, since empty groups were just deleted) so no
     // reference to the departing account is left before we delete it.
-    tx.execute(
-        "UPDATE groups
-            SET created_by_account = (
-                SELECT MIN(account_id) FROM membership WHERE membership.group_id = groups.id
-            )
-          WHERE created_by_account = ?1",
-        params![account.id],
-    )
-    .map_err(ApiError::internal)?;
-    // Now nothing references the account: delete it.
-    tx.execute("DELETE FROM account WHERE id = ?1", params![account.id])
+    conn.execute(crate::db::REASSIGN_ABSENT_ORGANIZERS_SQL, [])
         .map_err(ApiError::internal)?;
+    // Now nothing references the account: delete it.
+    conn.execute("DELETE FROM account WHERE id = ?1", params![account_id])
+        .map_err(ApiError::internal)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/account/absorb-guest  { guest_key }
+// ---------------------------------------------------------------------------
+
+/// Someone used Drome as a guest and then signed in to an account they already
+/// had. Moves the guest's places in groups here and ends the guest account, so
+/// they are not in their groups twice. Both credentials are needed: the bearer
+/// token of the account that stays and the key of the one that goes. The days
+/// are the client's to move.
+pub(crate) async fn absorb_guest(
+    State(state): State<AppState>,
+    Extension(account): Extension<Account>,
+    Json(req): Json<GuestAuthRequest>,
+) -> Result<StatusCode, ApiError> {
+    let mut conn = state.db.lock().map_err(|_| ApiError::internal("db lock"))?;
+    let tx = conn.transaction().map_err(ApiError::internal)?;
+    // The account may have been deleted since the middleware ran.
+    load_account(&tx, account.id)?;
+    let Some(guest) = identity_owner(&tx, &guest_identity(&req.guest_key))? else {
+        return Err(ApiError::not_found("no account opens with that key"));
+    };
+    if guest == account.id {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "same_account",
+            "that key already opens this account",
+        ));
+    }
+    if !is_guest_only(&tx, guest)? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_a_guest",
+            "that account has its own sign-in, so it stays",
+        ));
+    }
+    crate::groups::move_places(&tx, guest, account.id)?;
+    remove_account(&tx, guest, &state.group_pass)?;
     tx.commit().map_err(ApiError::internal)?;
+    state.presence.forget(guest);
     Ok(StatusCode::NO_CONTENT)
 }

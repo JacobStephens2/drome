@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Privacy Policy — Drome</title>
-<meta name="description" content="How Drome handles your data: local-first by default, with opt-in accounts, sync, and friend groups. No ads, no third-party analytics, no tracking.">
+<meta name="description" content="How Drome handles your data, in the browser and on the iPhone: local-first by default, with opt-in accounts, sync, and friend groups. No ads, no trackers, and progress photos never leave your device.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%90%AA%3C/text%3E%3C/svg%3E">
 <style>
   :root {
@@ -40,13 +40,14 @@
     background-attachment: fixed;
   }
   .wrap { max-width: 720px; margin: 0 auto; padding: 0 24px; }
-  header { padding: 28px 0 0; display: flex; justify-content: space-between; align-items: baseline; }
+  header.wrap { padding-top: 28px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; }
   .brand { font-weight: 900; font-size: 1.35rem; letter-spacing: -0.03em; text-transform: uppercase; }
-  .brand a { color: var(--ink); text-decoration: none; }
+  .brand a { color: var(--ink); text-decoration: none; font-weight: 900; border: 0; }
   .brand .dot { color: var(--clay); }
-  header nav a { color: var(--ink-soft); text-decoration: none; font-size: 0.92rem; font-weight: 600; margin-left: 22px; }
+  header nav a { border: 0; color: var(--ink-soft); text-decoration: none; font-size: 0.92rem; font-weight: 600; margin-left: 22px; }
   header nav a:hover { color: var(--clay); }
-  main { padding: 64px 0 40px; }
+  main.wrap { padding-block: 64px 40px; }
   .kicker {
     font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
     font-size: 0.78rem; letter-spacing: 0.14em; text-transform: uppercase;
@@ -73,14 +74,12 @@
   p strong, li strong { color: var(--ink); }
   ul { margin: 0 0 14px 22px; color: var(--ink-soft); }
   li { margin-bottom: 8px; }
+  code { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace; font-size: 0.92em; color: var(--ink); }
   a { color: var(--clay); font-weight: 600; text-decoration: none; border-bottom: 1.5px solid var(--line); }
   a:hover { border-bottom-color: var(--clay); }
   footer { margin-top: 70px; border-top: 1.5px solid var(--line); padding: 30px 0 46px; }
   footer p { font-size: 0.85rem; }
 </style>
-  <!-- Umami (self-hosted) -->
-  <script defer src="https://analytics.stephens.page/script.js" data-website-id="e0c5f107-1727-4190-978d-6d64aef3724b" data-domains="drome.day"></script>
-  <script defer src="https://analytics.stephens.page/recorder.js" data-website-id="e0c5f107-1727-4190-978d-6d64aef3724b"></script>
 </head>
 <body>
 
@@ -90,51 +89,71 @@
 </header>
 
 <main class="wrap">
-  <div class="kicker">Drome for iOS</div>
+  <div class="kicker">In your browser and on your iPhone</div>
   <h1>Privacy Policy</h1>
-  <p class="effective">Effective July 18, 2026 - updated for optional accounts, sync, and groups</p>
+  <p class="effective">Effective December 31, 2026 - updated for Drome in the browser, guest accounts, daily totals, and the group pass</p>
 
   <div class="tldr">
-    Drome is <b>local-first</b>. With no account, everything you log stays in a local database on your device and nothing leaves it. Accounts, sync, and friend groups are <b>opt-in</b> - turn them on and only the data described below goes to Drome's own server. No ads, no third-party analytics, no tracking, ever.
+    Drome is <b>local-first</b>. What you log stays on your device - in this browser, or in the iPhone app - until you <b>choose</b> to back it up or join a group. Then only what is described below goes to Drome's own server. Progress photos <b>never leave your device</b>. No ads, no trackers, ever.
   </div>
 
-  <h2>What Drome collects</h2>
-  <p><strong>By default, nothing.</strong> With no account, Drome (bundle ID <strong>day.drome.app</strong>) collects no data and has nothing to send anywhere. It uses no third-party analytics or advertising SDKs and no crash-reporting service - true whether or not you sign in.</p>
-  <p>Accounts, sync, and friend groups are optional. If you turn them on, Drome sends the data described below to its own server, run by Jacob Stephens. There are no third parties in that path, no advertising, and no analytics on it, and none of it is ever sold or shared.</p>
-
-  <h2>Where your data lives (no account)</h2>
-  <p>Everything you enter - water logs, workouts, reading, diet check-offs, progress photos, and challenge history - is stored in a local SQLite database on your device. The Drome home-screen widget reads and writes that same on-device database; nothing about that sharing leaves your phone.</p>
-  <p>Your device backups work the way Apple designed them: if you use iCloud Backup or an encrypted local backup, Drome's data is included in that backup under your Apple account, governed by <a href="https://www.apple.com/legal/privacy/">Apple's privacy policy</a>. Without an account, Drome itself uploads nothing.</p>
-
-  <h2>Accounts and sign-in</h2>
-  <p>An account is optional and exists only to enable sync and groups. You can sign in two ways:</p>
+  <h2>The short version</h2>
   <ul>
-    <li><strong>Sign in with Apple.</strong> Drome stores the opaque user identifier Apple issues for you. It does not receive your name, and never sees your Apple ID password.</li>
-    <li><strong>Email code.</strong> You enter an email address and Drome emails a six-digit sign-in code through Resend, its email provider. Drome stores that email address to identify your account.</li>
+    <li><strong>On your own, with no account:</strong> your days and photos stay on your device. The server learns only that somebody started, or reached Day 7, that day, not who - see <a href="#totals">Daily totals</a>.</li>
+    <li><strong>If you join a group or tap "Keep my days safe":</strong> your logs are copied to Drome's server under a random key. No name or email is needed for the backup.</li>
+    <li><strong>Always:</strong> no advertising, no third-party analytics, no tracking across sites, and your data is never sold or shared.</li>
+  </ul>
+  <p>The server is run by Jacob Stephens. The outside services involved are named on this page: Resend for sign-in emails, Cloudflare R2 for encrypted backups of the server, Stripe for the optional group pass, and Apple if you use its sign-in.</p>
+
+  <h2>Where your data lives</h2>
+  <p><strong>In the browser.</strong> Everything you enter - water logs, workouts, reading, diet check-offs, progress photos, and challenge history - is saved in this browser's own storage on this device, twice, because browsers sometimes lose one. Other websites cannot read it. Drome also saves a copy of the app itself there, so that it opens with no connection. Drome in the browser loads nothing from other companies: no fonts, scripts, or pictures.</p>
+  <p>Clearing the browser's data for drome.day deletes all of it, and some browsers do that by themselves: Safari may clear a site you have not opened for seven days, unless it is on your Home Screen. That is why Drome offers a backup.</p>
+  <p><strong>On the iPhone.</strong> Everything is in a local database on your phone, shared only with Drome's own home-screen widget. If you use iCloud Backup or an encrypted local backup, Drome's data is included in it under your Apple account, governed by <a href="https://www.apple.com/legal/privacy/">Apple's privacy policy</a>.</p>
+
+  <h2>The guest account and its one cookie</h2>
+  <p>In the browser, joining a group or tapping "Keep my days safe" makes a <strong>guest account</strong>: a long random key, with no name and no email attached. Drome's server stores only a SHA-256 hash of that key, and keeps a copy of your days under it.</p>
+  <p>The server also sets <strong>one cookie</strong>, <code>drome_guest</code>, holding that same key. It has one job: if your browser clears Drome's storage, opening Drome again finds your account and brings your days back. It is sent only to Drome's sign-in address on drome.day, scripts cannot read it, and it expires after 400 days. It is not used to follow you anywhere. Deleting the account removes it. Until you do one of those two things, Drome sets no cookie at all.</p>
+  <p>When Drome opens with nothing saved, it asks the server once whether that cookie is there. If not, nothing is stored.</p>
+
+  <h2>Other ways to sign in</h2>
+  <p>Optional, and useful mainly to reach the same days from another device.</p>
+  <ul>
+    <li><strong>Email code.</strong> You enter an email address and Drome emails a six-digit code through Resend, its email provider. Drome stores that address to identify your account. In the browser you can add an email to a guest account the same way.</li>
+    <li><strong>Sign in with Apple</strong> (iPhone app). Drome stores the opaque user identifier Apple issues for you. It does not receive your name, and never sees your Apple ID password.</li>
   </ul>
   <p>Sign-in tokens are stored on the server only as SHA-256 hashes, never in the clear.</p>
 
   <h2>Sync (optional)</h2>
-  <p>When you turn sync on, the events you log - the same append-only journal the app keeps locally (water, workouts, reading, diet check-offs, and markers that a task was completed) plus your challenge settings - are sent to and stored on Drome's server, so your history is backed up and available on your other devices. The server database is continuously replicated to encrypted object storage (Cloudflare R2) so it survives a server failure.</p>
+  <p>With an account, the events you log - the same append-only journal the app keeps locally (water, workouts, reading, diet check-offs, and markers that a task was completed), with any notes and book titles you typed - plus your challenge settings are sent to and stored on Drome's server, so your history is backed up and available on your other devices. The server database is continuously replicated to encrypted object storage (Cloudflare R2) so it survives a server failure.</p>
   <p><strong>Progress photos are never uploaded.</strong> The app strips any photo reference before syncing and the server stores none, so sync records only that you completed the photo task, never the image or a link to it.</p>
 
   <h2>Groups (optional)</h2>
   <p>If you create or join a friend group, the other members can see only the display name you choose for that group, how far along you are (day number and current run), and whether you have finished each of today's tasks. They cannot see your progress photos, your workout or reading notes, your diet, any other challenge, your email, or your Apple identifier. The name you show is per-group, and your identity in one group cannot be linked to you in another. In-app nudges record only who nudged whom - never any message text.</p>
+  <p>An invite link looks like <strong>drome.day/j/#CODE</strong>. Anyone who has the link can see the group's name, the organizer's display name, how many people are in it, and when it starts, so share it only with people you want to have it. Your browser does not send the part after the # when it loads the page, so it stays out of ordinary web server logs; Drome then asks its own server about that code to show you who invited you.</p>
+
+  <h2 id="totals">Daily totals</h2>
+  <p>To learn whether Drome works for people, the server keeps a few <strong>totals per day</strong>: how many times invite links were opened, how many people joined a group, started, logged something for the first time, and reached Day 7, Day 30 and Day 75, and roughly how many seconds it took to get to Day 1. Each is one number that goes up by one. No name, account, device, cookie, or address is stored with it, and there is nothing in it that could lead back to you.</p>
+  <p>For people with an account, totals such as "how many accounts reached Day 30" can also be added up from the synced logs. Only the sums are looked at.</p>
+  <p>As with any website, your device's network address reaches our web server when you load a page. Drome uses it to limit abuse, such as thousands of sign-ups at once, not to identify you.</p>
+
+  <h2>The group pass and payments</h2>
+  <p>Drome is free for one person. If larger groups need a pass, only the <strong>organizer who chooses to buy it</strong> pays, once, on a page run by <strong>Stripe</strong>. Card details go to Stripe and never reach Drome, and Stripe handles them under <a href="https://stripe.com/privacy">its own privacy policy</a>. Nobody else in the group has any contact with Stripe.</p>
+  <p>Drome keeps a record of each payment: Stripe's session and payment identifiers, the group's identifier, and the amount. It holds no account, name, or email; who paid is known to Stripe, not written down by Drome. These records are kept after a group is deleted, because payments have to stay accounted for.</p>
 
   <h2>Photos</h2>
-  <p>Progress photos you take or attach in Drome are stored on your device only. Drome does not upload them anywhere - including when sync is on - and accesses only the photos you explicitly choose.</p>
+  <p>Progress photos you take or attach in Drome are stored only where you added them: in that browser or on that phone. Drome does not upload them anywhere - including when sync is on - and accesses only the photos you explicitly choose. That also means Drome cannot get them back for you: a backup file does not include them, and clearing the browser's data or deleting the app deletes them.</p>
 
   <h2>Export and backup</h2>
   <p>Drome can export your data on request. Exports are user-initiated: the file is created on your device and goes only where you choose to send or save it. Once you share an export, that copy is governed by whatever service you shared it to.</p>
 
   <h2>Data deletion</h2>
-  <p>Deleting the app removes all of Drome's local data from your device (aside from copies in device backups or exports you created yourself). If you created an account, you can delete it from within the app; deleting your account removes your account, synced events, group memberships, and sessions from the server. If you never signed in, there is nothing on any server to delete.</p>
+  <p>"Start over" in Settings, or clearing the browser's data for drome.day, removes Drome's data from a browser; deleting the app removes it from an iPhone (aside from copies in device backups or exports you created yourself). If you have an account, a guest account included, you can delete it from within the app; that removes your account, synced events, group memberships, and sessions from the server. The payment records described above stay. If you never made an account, there is nothing about you on the server to delete.</p>
 
   <h2>Children</h2>
-  <p>Drome is not directed at children and collects no data from anyone, including children, who does not create an account.</p>
+  <p>Drome is not directed at children and does not knowingly collect personal data from them.</p>
 
   <h2>Changes to this policy</h2>
-  <p>This policy is updated before any change to how Drome handles your data takes effect, and material changes are called out in the App Store release notes. The current policy always lives at <a href="https://drome.day/privacy/">drome.day/privacy</a>.</p>
+  <p>This policy is updated before any change to how Drome handles your data takes effect, and material changes to the iPhone app are also called out in its release notes. The current policy always lives at <a href="https://drome.day/privacy/">drome.day/privacy</a>, and every earlier version is in <a href="https://github.com/JacobStephens2/drome/commits/main/deploy/web/privacy/index.html">its public history</a>.</p>
 
   <h2>Contact</h2>
   <p>Questions about this policy: email <a href="mailto:jacob@stephens.page">jacob@stephens.page</a> or open an issue at <a href="https://github.com/JacobStephens2/drome/issues">github.com/JacobStephens2/drome/issues</a>.</p>

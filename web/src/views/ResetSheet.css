@@ -1,0 +1,5 @@
+.reset { padding-top: var(--l); }
+.reset .title { margin-bottom: calc(-1 * var(--s)); }
+.reset-delete { color: var(--miss-text); }
+.reset-saved { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 14px; font-weight: 700; color: var(--done-text); }
+.reset-note { text-align: center; }

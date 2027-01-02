@@ -1,0 +1,10 @@
+.pass-active { display: flex; align-items: center; gap: var(--s); font-size: 15px; font-weight: 700; color: var(--done-text); }
+.pass-note { margin: 0 var(--m); }
+.pass-small { display: flex; align-items: center; justify-content: space-between; margin: 0 0 0 var(--m); }
+.pass-price { font-size: 48px; font-weight: 900; letter-spacing: -1px; line-height: 1.1; padding-top: var(--s); }
+.pass-point { display: flex; gap: 10px; font-weight: 600; }
+.pass-point svg { color: var(--done-text); flex: none; margin-top: 1px; }
+.pass-back { align-items: center; text-align: center; padding-top: var(--m); }
+.pass-back svg { color: var(--camel-text); }
+.pass-back svg.ready { color: var(--done-text); }
+.pass-title { font-size: 22px; font-weight: 900; letter-spacing: -0.3px; }

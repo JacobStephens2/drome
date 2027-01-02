@@ -1,0 +1,12 @@
+.pours { max-height: calc(3 * var(--tap)); overflow-y: auto; overscroll-behavior: contain; }
+.pours-none { min-height: var(--tap); display: flex; align-items: center; font-size: 13px; font-weight: 600; color: var(--ink-60); }
+.pour { position: relative; overflow: hidden; }
+.pour + .pour { border-top: 1px solid var(--ink-10); }
+.pour-under { position: absolute; inset: 0; display: flex; align-items: center; justify-content: flex-end; padding-right: var(--m); background: var(--miss); color: var(--on-accent); font-size: 13px; font-weight: 700; }
+.pour-row { position: relative; display: flex; align-items: center; gap: var(--s); min-height: calc(var(--tap) - 1px); background: var(--sand); touch-action: pan-y; }
+.pour-time { font-size: 13px; font-weight: 600; color: var(--ink-60); }
+.pour-tag { padding: 2px 6px; border-radius: 999px; background: var(--ink-10); font-size: 10px; font-weight: 700; letter-spacing: 0.3px; color: var(--ink-60); }
+.pour-oz { margin-left: auto; font-size: 14px; font-weight: 700; color: var(--ink-75); }
+.pour-oz.minus { color: var(--miss-text); }
+.pour-row .icon-btn { margin-right: calc(-1 * var(--s)); color: var(--ink-60); }
+.pour-row .icon-btn:focus-visible { outline-offset: -3px; }
