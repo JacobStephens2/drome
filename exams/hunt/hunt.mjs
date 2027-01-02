@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
-const web = join(import.meta.dirname, '../../web')
+const web = process.env.WEB ?? join(import.meta.dirname, '../../web')
 const { build } = await import(createRequire(join(web, 'package.json')).resolve('esbuild'))
 const { chromium } = await import(join(web, 'test/browser/playwright.mjs'))
 const [minutes, browsers, busy] = process.argv.slice(2, 5).map(Number)
@@ -29,8 +29,8 @@ const server = createServer((req, res) => {
   const [type, body] = files[req.url] ?? ['text/plain', '']
   res.writeHead(200, { 'content-type': type }).end(body)
 })
-await new Promise((r) => server.listen(46046, '127.0.0.1', r)) // Always the same, so saved files can be opened elsewhere.
-const url = 'http://localhost:46046/'
+await new Promise((r) => server.listen(Number(process.env.PORT ?? 46046), '127.0.0.1', r)) // Always the same, so saved files can be opened elsewhere.
+const url = `http://localhost:${server.address().port}/`
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // What the browser says about every opening of the database, its own "data loss" notice included.
@@ -48,7 +48,7 @@ const spy = () => {
   }
 }
 const launch = async (dir, log) => {
-  const context = await chromium.launchPersistentContext(dir, { args: ['--enable-logging=stderr', '--v=0'], logger: { isEnabled: (n) => n === 'browser', log: (_n, _s, m) => void log.push(String(m).slice(0, 400)) } })
+  const context = await chromium.launchPersistentContext(dir, { executablePath: process.env.CHROME, args: ['--enable-logging=stderr', '--v=0'], logger: { isEnabled: (n) => n === 'browser', log: (_n, _s, m) => void log.push(String(m).slice(0, 400)) } })
   await context.addInitScript(spy)
   return context
 }
@@ -67,7 +67,7 @@ function kill(dir) {
 }
 
 const until = Date.now() + minutes * 60_000
-const count = { kills: 0, lives: 0, forgot: 0, short: 0, errors: 0 }
+const count = { kills: 0, lives: 0, wiped: 0, forgot: 0, short: 0, errors: 0 }
 let found = 0
 async function life(name) {
   const dir = mkdtempSync(join(tmpdir(), 'drome-hunt-')), before = dir + '-before', older = dir + '-older'
@@ -95,6 +95,7 @@ async function life(name) {
       await listen()
       page = await open(context)
       const now = await total(page)
+      if ((await page.evaluate(() => window.opens)).some((o) => o.dataLoss === 'total')) count.wiped++ // The browser threw it away.
       if (now !== null && now >= saved) continue
       count[now === null ? 'forgot' : 'short']++
       const keep = join(out, `case-${process.pid}-${++found}`)
