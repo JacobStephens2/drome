@@ -1,0 +1,40 @@
+name: exam-hunt
+
+# Issue #46: kills Chromium over and over on GitHub's machines, where a
+# challenge once went missing, and keeps the storage files if it happens again.
+# Lives on the exams branch only.
+
+on:
+  push:
+    branches: [claude/big-bets-4sge7o-exams]
+    paths: ["exams/hunt/**", ".github/workflows/exam-hunt.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browsers: [3, 8]
+        busy: [0, 4]
+        mode: [copy, fast]
+        include:
+          - { browsers: 3, busy: 12, mode: copy }
+          - { browsers: 3, busy: 12, mode: fast }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: cd web && npm ci && npm install --no-save playwright@1.63.0 && npx playwright install --with-deps chromium
+      - run: node exams/hunt/hunt.mjs 8 ${{ matrix.browsers }} ${{ matrix.busy }} found ${{ matrix.mode }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: found-${{ matrix.browsers }}-${{ matrix.busy }}-${{ matrix.mode }}
+          path: found
+          if-no-files-found: ignore
