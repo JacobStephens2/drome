@@ -13,7 +13,7 @@ window.pilot = async (seed, name = '') => {
     let r = rnd() * choices.reduce((a, c) => a + c[1], 0); let what = choices.find((c) => (r -= c[1]) < 0)[0]
     let to = { ...from }, go, kind = 'log', test = null
     if (what === 'water') {
-      await U.tap(/^Water(,| done,)/); const b = await U.until(() => { if (/^Day \d+ done/.test(U.dialog() ?? '')) U.top().click(); return U.all(/^Log .+ ounces$/)[0] }); const undo = U.find('Undo last')
+      await U.tap(/^Water(,| done,)/); const b = await U.until(() => { if (/^Day \d+ done/.test(U.dialog() ?? '')) U.top().click(); else if (!U.dialog()) U.find(/^Water(,| done,)/, document)?.click(); return U.all(/^Log .+ ounces$/)[0] }); const undo = U.find('Undo last')
       if (undo && rnd() < 0.3) { what = 'undo water'; kind = 'undo'; to = null; go = () => undo.click(); test = () => !U.find('Undo last') }
       else { to.oz += +/(\d+) ounces$/.exec(U.text(b))[1]; go = () => b.click() }
     } else if (what === 'pages') { const on = from.pages >= 10; kind = on ? 'undo' : 'log'; to.pages += on ? -10 : 10; go = () => U.find(on ? 'Undo last reading entry' : 'Mark 10 pages read', document).click()
@@ -27,8 +27,9 @@ window.pilot = async (seed, name = '') => {
       if (what === 'outdoor' || what === 'second') { to = null; test = () => JSON.stringify(U.board()) !== JSON.stringify(from) }
     }
     test ??= () => { const at = U.board(); return at && Object.keys(to).every((k) => (k === 'oz' ? Math.abs(at.oz - to.oz) <= 1 : at[k] === to[k])) }
-    await tell('intent', { from, to, what, kind }); go()
-    const got = await U.until(() => { const d = U.dialog(); if (/^Over .* in an hour$/.test(d ?? '')) U.find('Log anyway').click(); if (/^Un-mark and delete/.test(d ?? '')) U.find('Delete the picture').click(); if (/didn.t save/.test(d ?? '')) return 'refused'; return test() && 'ok' }, 40000).catch((e) => ({ stuck: e.message }))
+    let covered = false; await tell('intent', { from, to, what, kind }); go()
+    const got = await U.until(() => { const d = U.dialog(); if (/^Over .* in an hour$/.test(d ?? '')) U.find('Log anyway').click(); if (/^Un-mark and delete/.test(d ?? '')) U.find('Delete the picture').click(); if (what === 'photo' && kind === 'undo' && /^Day \d+ done/.test(d ?? '')) { U.top().click(); covered = true } else if (covered && !d && !test()) { covered = false; go() } // The day's moment came up over the question: put it away and ask again, as a person would.
+      if (/didn.t save/.test(d ?? '')) return 'refused'; return test() && 'ok' }, 40000).catch((e) => ({ stuck: e.message }))
     if (got.stuck) return tell('stuck', { from, to, what, kind, error: got.stuck, state: U.board() })
     await tell(got === 'ok' ? 'shown' : 'refused', { state: U.board(), text: got === 'ok' ? '' : U.top().textContent, from, what, kind })
   }

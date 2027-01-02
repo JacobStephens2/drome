@@ -120,7 +120,7 @@ async function life(name) {
     console.log('ERROR', name, round, String(error).slice(0, 600), JSON.stringify(log.slice(-8)))
   } finally {
     kill(dir); await context?.close().catch(() => {})
-    for (const d of [dir, before, older]) rmSync(d, { recursive: true, force: true, maxRetries: 5 })
+    for (const d of [dir, before, older]) try { rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch (error) { console.log('left behind', d, error.code) }
   }
 }
 const load = Array.from({ length: busy }, () => spawn(process.execPath, ['-e', 'for(;;)Math.sqrt(Math.random())'], { stdio: 'ignore' }))
