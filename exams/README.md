@@ -40,7 +40,7 @@ programs at the paths in its first lines. The other folders were run from here.
 `results*` files hold the raw lines. Notes for reading them:
 
 - The 836 kills on 41cd248 missed a real loss, because they used Chrome 159. Chrome 153 deletes its
-  database after some kills (issue #46). Run kills against both: `CHROME=/path/to/chrome-headless-shell`.
+  database after some kills (issue #46). To hunt with another version: `CHROME=/path/to/chrome-headless-shell node exams/hunt/hunt.mjs …`.
 - WebKit's "Session terminated without a reply" is the driver dropping out, on old versions too.
 - `trouble.mjs` used to wait for good when the "Day 1 done" screen came up over the sheet it was
   using. It now puts that screen away and goes on.
