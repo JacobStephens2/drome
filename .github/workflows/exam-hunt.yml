@@ -1,7 +1,8 @@
 name: exam-hunt
 
-# Issue #46: kills Chromium over and over on GitHub's machines, where a
+# Issues #46 and #48: kills Chromium over and over on GitHub's machines, where a
 # challenge once went missing, and keeps the storage files if it happens again.
+# Any change here runs it again, on the app as merged into this branch.
 # Lives on the exams branch only.
 
 on:
