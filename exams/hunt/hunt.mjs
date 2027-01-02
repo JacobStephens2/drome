@@ -3,7 +3,7 @@
 // storage files, so that a browser that forgets its days leaves behind the exact files it was given.
 // `fast` skips that copy and reopens at once, as the app's own test does.
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -70,7 +70,7 @@ const until = Date.now() + minutes * 60_000
 const count = { kills: 0, lives: 0, forgot: 0, short: 0, errors: 0 }
 let found = 0
 async function life(name) {
-  const dir = mkdtempSync(join(tmpdir(), 'drome-hunt-')), before = dir + '-before'
+  const dir = mkdtempSync(join(tmpdir(), 'drome-hunt-')), before = dir + '-before', older = dir + '-older'
   let context, saved = 0, round = 0, log = []
   count.lives++
   const listen = () => context.exposeBinding('reported', (_s, n) => void (saved = n))
@@ -89,7 +89,7 @@ async function life(name) {
       const alive = () => pids.filter((p) => { try { return !/^State:\s+[ZX]/m.test(readFileSync(`/proc/${p}/status`, 'utf8')) } catch { return false } })
       await context.close().catch(() => {})
       const stillAlive = alive()
-      if (!fast) rmSync(before, { recursive: true, force: true }), cpSync(dir, before, { recursive: true, filter: (f) => !/Singleton|Cache|LOCK$/.test(f) })
+      if (!fast) rmSync(older, { recursive: true, force: true }), existsSync(before) && renameSync(before, older), cpSync(dir, before, { recursive: true, filter: (f) => !/Singleton|Cache|LOCK$/.test(f) })
       log = []
       context = await launch(dir, log)
       await listen()
@@ -108,6 +108,10 @@ async function life(name) {
       report.later = { now: await total(page), opens: await page.evaluate(() => window.opens) }
       writeFileSync(join(keep, 'report.json'), JSON.stringify(report, null, 1))
       console.log('CASE', JSON.stringify(report))
+      for (const [when, d] of fast ? [] : [['the kill before', older], ['this kill', before]]) {
+        console.log(`-- ${when}`)
+        console.log(spawnSync('sh', ['-c', 'cd "$0"/Default/IndexedDB/*.leveldb && ls -l && python3 "$1" *.log MANIFEST*; cat CURRENT; tail -n 8 LOG', d, join(import.meta.dirname, 'ldblog.py')], { encoding: 'utf8' }).stdout)
+      }
       break
     }
   } catch (error) {
@@ -115,7 +119,7 @@ async function life(name) {
     console.log('ERROR', name, round, String(error).slice(0, 600), JSON.stringify(log.slice(-8)))
   } finally {
     kill(dir); await context?.close().catch(() => {})
-    for (const d of [dir, before]) rmSync(d, { recursive: true, force: true, maxRetries: 5 })
+    for (const d of [dir, before, older]) rmSync(d, { recursive: true, force: true, maxRetries: 5 })
   }
 }
 const load = Array.from({ length: busy }, () => spawn(process.execPath, ['-e', 'for(;;)Math.sqrt(Math.random())'], { stdio: 'ignore' }))
