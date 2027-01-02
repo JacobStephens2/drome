@@ -59,6 +59,19 @@ at the deployed commit and nothing else. `web-ci` rebuilds and fails if they are
 - The key `line` names this history and is there from the first change on. No `line` where there
   was one means that the browser lost the database: that is an error, never "no days". At the next
   look the copy is put back, if it is ahead and of the same line. Pictures follow one at a time.
+- **Nothing stays open in a page that is left.** Safari freezes such a page for the Back button
+  with its transactions open, and then no page of the site can use storage until the frozen one is
+  dropped. So every transaction starts with `begin`, a save ends with `commit()`, and `pagehide`
+  aborts the rest. What was aborted is tried again if the person comes back.
+  One case is left, and no page can prevent it: being left in the instant the database itself is
+  made. The next page then says it did not load, instead of starting an app that saves nothing.
+  Closing the tab cures it.
+- **Safari can restart its storage** behind an open page, which can then never save again
+  ("Connection to Indexed Database server lost"). The page reloads itself: at once when nobody is
+  busy, otherwise at the next save. A tap that was under way is looked up afterwards by its write
+  id, and only if it is missing does a message say so.
+- A save is tried again for 5 seconds. If storage is still away after that, the message says that
+  Drome can't tell, never that nothing was changed.
 - `navigator.storage.persist()` is asked for after the first log.
 - **Safari can clear a site's storage after seven days without a visit.** Two defences:
   1. Joining a group, or tapping "Keep my days safe", makes a guest account: a random key, no

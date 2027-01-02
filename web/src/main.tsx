@@ -3,10 +3,10 @@ import './ui/base.css'
 import { render } from 'preact'
 import { signal } from '@preact/signals'
 import { Alerts, App } from './App'
-import { boot, phase, rememberStarted, startedBefore } from './boot'
+import { boot, phase, rememberStarted, startedBefore, storeReady } from './boot'
 import * as model from './model'
 import { startAccount } from './net/account'
-import { registerOffline } from './offline'
+import { busy, registerOffline } from './offline'
 import { pretendServer } from './preview'
 import { clearInvite, takeInvite } from './route'
 import { Jerome } from './ui/Jerome'
@@ -77,3 +77,4 @@ render(<Root />, document.getElementById('app')!)
 void boot()
 startAccount()
 registerOffline()
+void storeReady.then(() => (model.openStore().mayRestart = () => !busy()))

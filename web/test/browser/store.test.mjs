@@ -441,3 +441,164 @@ test('a save whose answer is lost is neither lost nor saved twice', async () => 
   assert.equal(await total(page), 340)
   await context.close()
 })
+
+test('a page that is left holds no storage open, and goes on if the person comes back', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  const got = await page.evaluate(async () => {
+    // A transaction that is open and was not handed over stays open in a
+    // page that Safari has frozen, and locks every other page out.
+    const held = new Set()
+    const begin = IDBDatabase.prototype.transaction
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = begin.apply(this, args)
+      held.add(tx)
+      tx.addEventListener('complete', () => held.delete(tx))
+      tx.addEventListener('abort', () => held.delete(tx))
+      for (const end of ['commit', 'abort']) {
+        const call = tx[end]
+        tx[end] = () => {
+          held.delete(tx) // Also when this throws: then the browser is ending it already.
+          call.call(tx)
+        }
+      }
+      return tx
+    }
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const go = (type) => dispatchEvent(new PageTransitionEvent(type, { persisted: true }))
+    const open = []
+    const jobs = []
+    for (let n = 0; n < 24; n++) {
+      jobs.push(store.write((c) => c.log_water({ ml: 10, now: at(0, n) })), store.setSetting('n' + n, n), store.setting('n'), store.photo('none'), store.catchUp())
+      await wait(n / 2)
+      go('pagehide')
+      open.push(held.size)
+      await wait(n % 3 ? 0 : 90) // Long enough for the next try, if it did not wait.
+      open.push(held.size)
+      go('pageshow')
+    }
+    const failed = (await Promise.allSettled(jobs)).filter((job) => job.status === 'rejected').map((job) => String(job.reason))
+    return { open: open.filter(Boolean).length, failed, logs: store.read.water_log({ now: at(0, 30), date: '2026-06-21' }).length, settings: (await Promise.all(jobs.keys().map((n) => store.setting('n' + n)))).filter((n) => n !== undefined).length }
+  })
+  assert.deepEqual(got, { open: 0, failed: [], logs: 24, settings: 24 })
+  await context.close()
+})
+
+test('when storage stays away, a save never claims more than it knows', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  const got = await page.evaluate(async () => {
+    const [begin, openDb] = [IDBDatabase.prototype.transaction, IDBFactory.prototype.open]
+    const away = async (ms, write) => {
+      // It lands, the page hears only that the connection closed, and for
+      // a while nothing opens: the browser's storage process was restarted.
+      IDBDatabase.prototype.transaction = function (...args) {
+        const tx = begin.apply(this, args)
+        if (args[1] !== 'readwrite') return tx
+        IDBDatabase.prototype.transaction = begin
+        IDBFactory.prototype.open = () => {
+          throw new DOMException('away', 'UnknownError')
+        }
+        setTimeout(() => (IDBFactory.prototype.open = openDb), ms)
+        Object.defineProperty(tx, 'oncomplete', { set() {} })
+        tx.addEventListener('complete', () => this.dispatchEvent(new Event('close')))
+        return tx
+      }
+      return write().then(() => 'saved', (error) => error.message)
+    }
+    const pour = (minute) => () => store.write((c) => c.log_water({ ml: 10, now: at(0, minute) }))
+    const short = await away(1500, pour(1))
+    const long = await away(9000, pour(2))
+    await new Promise((resolve) => setTimeout(resolve, 4000))
+    await store.catchUp()
+    return { short, long, logs: store.read.water_log({ now: at(0, 3), date: '2026-06-21' }).length }
+  })
+  assert.equal(got.short, 'saved')
+  assert.match(got.long, /can’t tell whether that was saved/)
+  assert.equal(got.logs, 2)
+  await context.close()
+})
+
+test('a browser that restarts its storage gets a fresh page, and only a tap that is lost is called lost', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  /** Safari from then on, for this page only. `after`: the save has landed by then. */
+  const restart = (after, tap) =>
+    page.evaluate(
+      async ([after, tap]) => {
+        const begin = IDBDatabase.prototype.transaction
+        IDBFactory.prototype.open = () => {
+          const request = Object.create(IDBRequest.prototype)
+          const error = new DOMException('Connection to Indexed Database server lost. Refresh the page to try again', 'UnknownError')
+          Object.defineProperties(request, { error: { value: error }, onsuccess: { writable: true }, onerror: { writable: true }, onupgradeneeded: { writable: true }, onblocked: { writable: true } })
+          setTimeout(() => request.onerror())
+          return request
+        }
+        IDBDatabase.prototype.transaction = function (...args) {
+          if (!after) throw new DOMException('The database connection is closing.', 'InvalidStateError')
+          const tx = begin.apply(this, args)
+          Object.defineProperty(tx, 'oncomplete', { set() {} })
+          tx.addEventListener('complete', () => this.dispatchEvent(new Event('close')))
+          return tx
+        }
+        void store.write((c) => c.log_water({ ml: 100, now: at(0, 1) }), { tap })
+      },
+      [after, tap],
+    )
+  const again = async () => {
+    await page.waitForEvent('load')
+    await page.waitForFunction(() => window.open_)
+    return page.evaluate(async () => {
+      await open_(true)
+      return { lostTap: store.lostTap, ml: store.read.day_state({ now: at(0, 2), date: '2026-06-21' }).water_ml, left: history.state?.dromeRestart ?? null }
+    })
+  }
+  for (const [after, tap, expected] of [
+    [true, true, { lostTap: false, ml: 100, left: null }],
+    [false, true, { lostTap: true, ml: 100, left: null }],
+    [false, false, { lostTap: false, ml: 100, left: null }],
+  ]) {
+    const [seen] = await Promise.all([again(), restart(after, tap)])
+    assert.deepEqual(seen, expected)
+    await page.reload() // By hand, so that it is not taken for a page that reloads in circles.
+    await page.waitForFunction(() => window.open_)
+    await page.evaluate(() => open_(true).then(() => undefined))
+  }
+
+  // Nobody is tapping: at once, but not while something is half typed.
+  await page.evaluate(() => {
+    window.asked = 0
+    store.mayRestart = () => (window.asked++, false)
+    IDBFactory.prototype.open = () => {
+      throw new DOMException('Connection to Indexed Database server lost. Refresh the page to try again', 'UnknownError')
+    }
+    IDBDatabase.prototype.transaction = () => {
+      throw new DOMException('closing', 'InvalidStateError')
+    }
+  })
+  await page.evaluate(() => store.catchUp())
+  await page.waitForTimeout(100)
+  assert.ok(await page.evaluate(() => window.asked) > 0)
+  const loaded = page.waitForEvent('load')
+  await page.evaluate(() => ((store.mayRestart = () => true), void store.catchUp()))
+  await loaded
+  await context.close()
+})
+
+test('storage that never answers at the start is an error, not an app that saves nothing', async () => {
+  const context = await launch(profile())
+  const page = await context.newPage()
+  await page.clock.install()
+  await page.goto(url)
+  await page.waitForFunction(() => window.open_)
+  const opened = page.evaluate(() => {
+    IDBFactory.prototype.open = () => Object.create(IDBRequest.prototype, Object.fromEntries(['onsuccess', 'onerror', 'onupgradeneeded', 'onblocked'].map((on) => [on, { writable: true }])))
+    return open_(false).then(() => 'opened', (error) => error.name)
+  })
+  for (let n = 0; n < 30; n++) await page.clock.runFor(1000)
+  assert.equal(await opened, 'TimeoutError')
+  await context.close()
+})
