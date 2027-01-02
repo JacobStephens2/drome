@@ -29,7 +29,7 @@ window.pilot = async (seed, name = '') => {
     test ??= () => { const at = U.board(); return at && Object.keys(to).every((k) => (k === 'oz' ? Math.abs(at.oz - to.oz) <= 1 : at[k] === to[k])) }
     let covered = false, answered = false; await tell('intent', { from, to, what, kind }); go()
     const got = await U.until(() => { const d = U.dialog(); if (/^Over .* in an hour$/.test(d ?? '')) U.find('Log anyway').click(); if (/^Un-mark and delete/.test(d ?? '')) { answered = true; U.find('Delete the picture').click() } if (what === 'photo' && kind === 'undo' && !answered && /^Day \d+ done/.test(d ?? '')) { U.top().click(); covered = true } else if (covered && !d && !test()) { covered = false; go() } // The day's moment came up over the question: put it away and ask again, as a person would.
-      if (/didn.t save/.test(d ?? '')) return 'refused'; return test() && 'ok' }, 40000).catch((e) => ({ stuck: e.message }))
+      if (/didn.t save|^Check before you log it again/.test(d ?? '')) return 'refused'; return test() && 'ok' }, 40000).catch((e) => ({ stuck: e.message }))
     if (got.stuck) return tell('stuck', { from, to, what, kind, error: got.stuck, state: U.board() })
     await tell(got === 'ok' ? 'shown' : 'refused', { state: U.board(), text: got === 'ok' ? '' : U.top().textContent, from, what, kind })
   }
@@ -56,7 +56,7 @@ window.pilotStart = async (seed) => {
 window.life = async (n, own, [on, off], seed) => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms)); await U.until(U.board, 20000); let flips = 0
   const poured = () => U.all(new RegExp(`^Remove ${own} ounces`), document).length
-  const answer = () => { if (/didn.t save/.test(U.dialog() ?? '')) throw new Error('refused: ' + U.top().textContent); (U.find('Log anyway') ?? U.find('ONWARD'))?.click(); if (/^Day \d+ done/.test(U.dialog() ?? '')) U.top().click() }
+  const answer = () => { if (/didn.t save|^Check before you log it again/.test(U.dialog() ?? '')) throw new Error('refused: ' + U.top().textContent); (U.find('Log anyway') ?? U.find('ONWARD'))?.click(); if (/^Day \d+ done/.test(U.dialog() ?? '')) U.top().click() }
   const until = async (test) => { const end = Date.now() + 30000; while (!test()) { if (Date.now() > end) throw new Error('never: ' + test + ' dialog ' + U.dialog()); answer(); await wait(4) } }
   for (let left = n; left > 0; left--) {
     if ((left * 7 + seed) % 3 === 0) { await until(() => { if (U.dialog() === 'Water') U.find('Done').click(); return !U.dialog() }); const was = !!U.find(off); (was ? U.find(off) : U.find(on)).click(); await until(() => !!U.find(off, document) !== was); flips++ }
