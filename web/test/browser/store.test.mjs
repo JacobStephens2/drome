@@ -636,3 +636,39 @@ test('a browser that restarts its storage while Drome is opening gets a fresh pa
   }
   await context.close()
 })
+
+test('a full disk is called a full disk, soon, also when the browser closes the storage over it', async () => {
+  const context = await launch(profile())
+  const page = await open(context)
+  await start(page)
+  const seen = await page.evaluate(async () => {
+    // What Chromium does: the save fails, and nothing opens until there is room.
+    const real = [IDBFactory.prototype.open, IDBDatabase.prototype.transaction]
+    const fill = () => {
+      IDBFactory.prototype.open = () => {
+        throw new DOMException('Encountered full disk while opening backing store for indexedDB.open.', 'QuotaExceededError')
+      }
+      IDBDatabase.prototype.transaction = function (...args) {
+        const tx = real[1].apply(this, args)
+        IDBDatabase.prototype.transaction = () => {
+          throw new DOMException('The database connection is closing.', 'InvalidStateError')
+        }
+        setTimeout(() => tx.abort())
+        tx.commit = () => {}
+        return tx
+      }
+    }
+    fill()
+    const before = performance.now()
+    const error = await store.write((c) => c.log_water({ ml: 100, now: at(0, 1) })).then(() => null, (e) => e)
+    const took = performance.now() - before
+    ;[IDBFactory.prototype.open, IDBDatabase.prototype.transaction] = real
+    await store.write((c) => c.log_water({ ml: 30, now: at(0, 2) }))
+    return { name: error?.name, message: error?.message, took, ml: store.read.day_state({ now: at(0, 3), date: '2026-06-21' }).water_ml }
+  })
+  assert.equal(seen.name, 'SaveError')
+  assert.match(seen.message, /out of storage space/)
+  assert.ok(seen.took < 2000, `${seen.took} ms`)
+  assert.equal(seen.ml, 30)
+  await context.close()
+})

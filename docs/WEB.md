@@ -71,7 +71,8 @@ at the deployed commit and nothing else. `web-ci` rebuilds and fails if they are
   busy, otherwise at the next save, and also when it happens while Drome is opening. A tap that was under way is looked up afterwards by its write
   id, and only if it is missing does a message say so.
 - A save is tried again for 5 seconds. If storage is still away after that, the message says that
-  Drome can't tell, never that nothing was changed.
+  Drome can't tell, never that nothing was changed. With a full disk it stops after three tries
+  and says so. Chromium closes the storage then, and gives the reason only when it is opened again.
 - `navigator.storage.persist()` is asked for after the first log.
 - **Safari can clear a site's storage after seven days without a visit.** Two defences:
   1. Joining a group, or tapping "Keep my days safe", makes a guest account: a random key, no

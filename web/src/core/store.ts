@@ -73,14 +73,18 @@ export interface WriteOptions {
   tap?: boolean
 }
 
+const outOfSpace = (error: unknown) => error instanceof DOMException && error.name === 'QuotaExceededError'
+
 /** The browser refused or lost the save; the log is not stored. */
 export class SaveError extends Error {
   /** `unsure`: storage stopped answering before it could be looked up. */
   constructor(readonly reason: unknown, readonly unsure = false) {
     super(
       unsure
-        ? 'This browser’s storage stopped answering, so Drome can’t tell whether that was saved. Reload the page to see.'
-        : reason instanceof DOMException && reason.name === 'QuotaExceededError'
+        ? outOfSpace(reason)
+          ? 'This browser is out of storage space, and Drome can’t tell whether that was saved. Free some up, then reload the page to see.'
+          : 'This browser’s storage stopped answering, so Drome can’t tell whether that was saved. Reload the page to see.'
+        : outOfSpace(reason)
           ? 'This browser is out of storage space. Free some up and try again.'
           : 'This browser couldn’t save that. Nothing was changed. Please try again.',
     )
@@ -309,6 +313,8 @@ export class Store {
     }
     const pending: Pending = { id: crypto.randomUUID() }
     let began = performance.now()
+    /** With a full disk, Chromium closes the storage and says why only here. */
+    let shut: unknown
     for (let attempt = 1; ; attempt++) {
       const before = departures
       try {
@@ -326,12 +332,15 @@ export class Store {
         try {
           this.#idb?.close()
         } catch {}
-        const full = error instanceof DOMException && error.name === 'QuotaExceededError'
+        const full = outOfSpace(error) || outOfSpace(shut)
         const last = attempt >= 3 && (full || performance.now() - began > RETRY_MS)
         if (!last) await pause(Math.min(60 * attempt, 500))
         const saved = await this.#reopen().then(
           (image) => ({ image }),
-          (why) => (cutOff(why) ? 'cut off' : null),
+          (why) => {
+            shut = why
+            return cutOff(why) ? 'cut off' : null
+          },
         )
         if (saved === 'cut off') {
           if (startAgain(options.tap ? pending.id : undefined)) return new Promise(() => {})
@@ -342,7 +351,7 @@ export class Store {
           attempt = 0
           began = performance.now()
         } else if (last) {
-          if (!saved) throw new SaveError(error, pending.value !== undefined)
+          if (!saved) throw new SaveError(outOfSpace(shut) ? shut : error, pending.value !== undefined)
           if (!landed(saved.image, pending.id)) throw new SaveError(error)
           this.#channel?.postMessage(this.#rev)
           await this.#copyOut({ ...pending.copy!, line: this.#line!, image: saved.image })
