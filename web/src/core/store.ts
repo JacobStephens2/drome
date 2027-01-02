@@ -69,15 +69,20 @@ export interface WriteOptions {
   photos?: PhotoChange | (() => PhotoChange)
   /** Small settings saved in the same transaction. `undefined` removes one. */
   kv?: Record<string, unknown>
+  /** Somebody is waiting to see this one land. */
+  tap?: boolean
 }
 
 /** The browser refused or lost the save; the log is not stored. */
 export class SaveError extends Error {
-  constructor(readonly reason: unknown) {
+  /** `unsure`: storage stopped answering before it could be looked up. */
+  constructor(readonly reason: unknown, readonly unsure = false) {
     super(
-      reason instanceof DOMException && reason.name === 'QuotaExceededError'
-        ? 'This browser is out of storage space. Free some up and try again.'
-        : 'This browser couldn’t save that. Nothing was changed. Please try again.',
+      unsure
+        ? 'This browser’s storage stopped answering, so Drome can’t tell whether that was saved. Reload the page to see.'
+        : reason instanceof DOMException && reason.name === 'QuotaExceededError'
+          ? 'This browser is out of storage space. Free some up and try again.'
+          : 'This browser couldn’t save that. Nothing was changed. Please try again.',
     )
     this.name = 'SaveError'
   }
@@ -89,10 +94,67 @@ export class DamagedStoreError extends Error {}
 /** Longer than any honest save. Safari can leave a request unanswered for good
  *  after the phone wakes; waiting on would freeze every later log. */
 const PATIENCE_MS = 12_000
+/** How long a save is tried again while storage keeps failing. */
+const RETRY_MS = 5_000
 
 const giveUp = () => new DOMException('storage did not answer', 'TimeoutError')
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const landed = (saved: ImageRecord | undefined, id: string) => saved?.writes?.includes(id) ?? false
+
+// Safari keeps a page that is left, frozen, for the Back button. If it had a
+// transaction open, that stays open too, and no page of this site can use
+// storage until the frozen one is dropped. So none may be open by then: a save
+// is handed over whole with `commit`, and what is still open when the page
+// goes is given up. If the person comes back, it is tried again.
+const live = new Set<IDBTransaction>()
+/** How often this page has been left. */
+let departures = 0
+let here: Promise<void> = Promise.resolve()
+let comeBack: (() => void) | undefined
+
+if (typeof addEventListener !== 'undefined') {
+  addEventListener('pagehide', () => {
+    departures++
+    if (!comeBack) here = new Promise((resolve) => (comeBack = resolve))
+    for (const tx of live) {
+      try {
+        tx.abort()
+      } catch {} // Handed over already: the browser finishes it.
+    }
+  })
+  addEventListener('pageshow', () => {
+    comeBack?.()
+    comeBack = undefined
+  })
+}
+
+/** The only way this file starts a transaction. */
+function begin(idb: IDBDatabase, stores: string | string[], mode: IDBTransactionMode = 'readonly', strict = false) {
+  if (comeBack) throw new DOMException('this page is being left', 'AbortError')
+  const tx = idb.transaction(stores, mode, strict ? { durability: 'strict' } : undefined)
+  live.add(tx)
+  for (const end of ['complete', 'abort']) tx.addEventListener(end, () => live.delete(tx))
+  return tx
+}
+
+/** Safari now and then restarts its storage, mostly behind a page that was put
+ *  away. "Connection to Indexed Database server lost. Refresh the page to try
+ *  again": a page that hears this can never save again, until it is reloaded. */
+const cutOff = (error: unknown) => error instanceof DOMException && /server lost/i.test(error.message)
+
+// What the load before this one left behind, if it reloaded for that reason.
+const RESTART = 'dromeRestart'
+const restarted = globalThis.history?.state?.[RESTART] as { tap?: string } | undefined
+if (restarted) history.replaceState({ ...history.state, [RESTART]: undefined }, '')
+
+/** Reloads the page. `tap`: a save somebody is waiting for, to be looked up
+ *  afterwards. False when this page is fresh from doing just that. */
+function startAgain(tap?: string): boolean {
+  if (restarted && performance.now() < 10_000) return false
+  history.replaceState({ ...history.state, [RESTART]: { tap } }, '')
+  location.reload()
+  return true
+}
 
 const settled = <T>(request: IDBRequest<T>) =>
   new Promise<T>((resolve, reject) => {
@@ -145,6 +207,11 @@ export class Store {
   readonly durable: boolean
   /** True when the newest image was damaged and an earlier one was opened. */
   recoveredFromEarlier = false
+  /** True when this page had to be reloaded in the middle of a tap, and what
+   *  was tapped is not saved. */
+  lostTap = false
+  /** Whether the page may be reloaded now, with nobody waiting for a save. */
+  mayRestart = () => true
 
   private constructor(idb: IDBDatabase | null, core: Core, rev: number, line?: Line, copy: Copy | null = null) {
     this.#idb = idb
@@ -153,6 +220,7 @@ export class Store {
     this.#line = line
     this.#copy = copy
     this.durable = idb !== null
+    this.#listen()
     if (idb && typeof BroadcastChannel !== 'undefined') {
       this.#channel = new BroadcastChannel(DB_NAME)
       this.#channel.onmessage = () => void this.catchUp()
@@ -167,17 +235,25 @@ export class Store {
       try {
         idb = await openDatabase()
       } catch (error) {
-        if (attempt < 4 && typeof indexedDB !== 'undefined') {
+        // Silence is not "no storage": a page Safari has frozen may hold it.
+        const silent = error instanceof DOMException && error.name === 'TimeoutError'
+        if (attempt < (silent ? 2 : 4) && typeof indexedDB !== 'undefined') {
           await pause(100 * attempt)
           continue
         }
-        if (expectDays) throw error
+        if (expectDays || silent) throw error
         console.warn('no storage', error)
         return new Store(null, new Core(null), 0)
       }
     }
     const copy = await Copy.open()
-    const { current, previous, line } = await load(idb, copy)
+    const before = departures
+    const loaded = await load(idb, copy).catch(async (error) => {
+      if (departures === before) throw error
+      await here
+      return load(idb, copy)
+    })
+    const { current, previous, line } = loaded
     let store: Store
     if (!current) store = new Store(idb, new Core(null), 0, line, copy)
     else {
@@ -192,8 +268,15 @@ export class Store {
         store.recoveredFromEarlier = other.rev !== current.rev
       }
     }
+    store.lostTap = restarted?.tap !== undefined && !landed(current, restarted.tap)
     void store.#tidy().catch((error) => console.warn('the second copy is behind', error))
     return store
+  }
+
+  /** The browser closed the connection: find out at once whether there is
+   *  another to be had, not at the next tap. */
+  #listen(): void {
+    if (this.#idb) this.#idb.onclose = () => void this.catchUp()
   }
 
   /** Reads, from memory. */
@@ -217,7 +300,9 @@ export class Store {
       return result
     }
     const pending: Pending = { id: crypto.randomUUID() }
+    let began = performance.now()
     for (let attempt = 1; ; attempt++) {
+      const before = departures
       try {
         const result = await this.#attempt(change, options, pending)
         this.#channel?.postMessage(this.#rev)
@@ -227,19 +312,34 @@ export class Store {
         // The core said no: its own transaction rolled back, nothing to retry.
         if (error instanceof CoreError) throw error
         // A phone can cut the storage connection when the app goes to the
-        // background. Start again from what is on disk, which may already
-        // hold this change if the connection was cut just after it landed.
+        // background, and the browser can restart its storage. Start again from
+        // what is on disk. That may already hold this change, if the connection
+        // was cut just after it landed: #attempt looks before it runs again.
         try {
           this.#idb?.close()
         } catch {}
-        if (attempt < 3) await pause(60 * attempt)
-        const saved = await this.#reopen().catch(() => undefined)
-        if (pending.value && landed(saved, pending.id)) {
-          this.#channel?.postMessage(this.#rev)
-          await this.#copyOut({ ...pending.copy!, line: this.#line!, image: saved })
-          return pending.value.is as R
+        const full = error instanceof DOMException && error.name === 'QuotaExceededError'
+        const last = attempt >= 3 && (full || performance.now() - began > RETRY_MS)
+        if (!last) await pause(Math.min(60 * attempt, 500))
+        const saved = await this.#reopen().then(
+          (image) => ({ image }),
+          (why) => (cutOff(why) ? 'cut off' : null),
+        )
+        if (saved === 'cut off') {
+          if (startAgain(options.tap ? pending.id : undefined)) return new Promise(() => {})
+          throw new SaveError(error, pending.value !== undefined)
         }
-        if (attempt === 3) throw new SaveError(error)
+        if (departures !== before) {
+          // Leaving the page stopped it, not the storage.
+          attempt = 0
+          began = performance.now()
+        } else if (last) {
+          if (!saved) throw new SaveError(error, pending.value !== undefined)
+          if (!landed(saved.image, pending.id)) throw new SaveError(error)
+          this.#channel?.postMessage(this.#rev)
+          await this.#copyOut({ ...pending.copy!, line: this.#line!, image: saved.image })
+          return pending.value!.is as R
+        }
       }
     }
   }
@@ -247,7 +347,7 @@ export class Store {
   #attempt<R>(change: (call: Calls) => R, options: WriteOptions, pending: Pending): Promise<R> {
     return new Promise<R>((resolve, reject) => {
       const idb = this.#idb!
-      const tx = idb.transaction([KV, PHOTOS], 'readwrite', { durability: 'strict' })
+      const tx = begin(idb, [KV, PHOTOS], 'readwrite', true)
       // Stops this attempt for certain before another one may start.
       const stop = () => {
         try {
@@ -272,6 +372,12 @@ export class Store {
           const saved = lookup.result
           if (this.#line && !named.result) throw vanished()
           this.#adopt(saved)
+          if (pending.value && landed(saved, pending.id)) {
+            // An earlier try landed after all. Only its copy may be missing.
+            nextRev = this.#rev
+            pending.copy = { ...pending.copy!, line: named.result!, image: saved }
+            return
+          }
           const value = change(this.#core.call)
           pending.value = { is: value }
           nextRev = this.#rev + 1
@@ -294,6 +400,7 @@ export class Store {
             for (const ref of photos.remove ?? []) store.delete(ref)
             for (const { ref, bytes, type } of photos.put ?? []) store.put({ bytes, type }, ref)
           }
+          tx.commit?.()
         } catch (error) {
           refusal = error
           tx.abort()
@@ -340,6 +447,7 @@ export class Store {
 
   async #reopen(): Promise<ImageRecord | undefined> {
     this.#idb = await openDatabase()
+    this.#listen()
     const { current, line } = await load(this.#idb, this.#copy)
     if (this.#line && !line) throw vanished()
     this.#line = line
@@ -363,7 +471,7 @@ export class Store {
   }
 
   async #copySettings(copy: Copy): Promise<void> {
-    const tx = this.#idb!.transaction(KV, 'readonly')
+    const tx = begin(this.#idb!, KV)
     const named = tx.objectStore(KV).get(LINE) as IDBRequest<Line | undefined>
     const values = collectSettings(tx.objectStore(KV))
     await finished(tx)
@@ -376,9 +484,8 @@ export class Store {
     const copy = this.#copy
     if (!copy || !this.#idb) return
     const [image, settings, copied] = [await copy.newest('image'), await copy.newest('settings'), await copy.photoRefs()]
-    const begin = () => this.#idb!.transaction([KV, PHOTOS], 'readwrite')
     // After `copied`: a picture is always in the database before the copy.
-    const tx = begin()
+    const tx = begin(this.#idb, [KV, PHOTOS], 'readwrite')
     const kv = tx.objectStore(KV)
     const saved = kv.get(IMAGE) as IDBRequest<ImageRecord | undefined>
     const named = kv.get(LINE) as IDBRequest<Line | undefined>
@@ -414,7 +521,7 @@ export class Store {
       const before = this.#rev
       try {
         if (this.#idb === broken) throw giveUp()
-        const kv = this.#idb.transaction(KV, 'readonly').objectStore(KV)
+        const kv = begin(this.#idb, KV).objectStore(KV)
         const [saved, line] = await Promise.all([settled<ImageRecord | undefined>(kv.get(IMAGE)), settled<Line | undefined>(kv.get(LINE))])
         if (this.#line && !line) throw vanished()
         this.#line = line
@@ -423,7 +530,7 @@ export class Store {
         try {
           this.#idb.close()
         } catch {}
-        await this.#reopen().catch(() => undefined)
+        await this.#reopen().catch((why) => cutOff(why) && this.mayRestart() && startAgain())
       }
       if (this.#rev !== before) this.#listeners.forEach((listener) => listener())
     })
@@ -441,12 +548,17 @@ export class Store {
    *  phone has cut this one. It throws when that fails too: "could not look"
    *  must never pass for "nothing there". */
   async #steady<T>(job: (idb: IDBDatabase) => Promise<T>): Promise<T> {
-    const idb = this.#idb!
-    try {
-      return await job(idb)
-    } catch {
-      await this.#refresh(idb)
-      return await job(this.#idb!)
+    for (let again = false; ; ) {
+      const idb = this.#idb!
+      const before = departures
+      try {
+        return await job(idb)
+      } catch (error) {
+        const left = departures !== before
+        if (again && !left) throw error
+        again = !left
+        await this.#refresh(idb)
+      }
     }
   }
 
@@ -463,7 +575,7 @@ export class Store {
       return
     }
     await this.#steady(async (idb) => {
-      const tx = idb.transaction(KV, 'readwrite', { durability: 'strict' })
+      const tx = begin(idb, KV, 'readwrite', true)
       const kv = tx.objectStore(KV)
       const named = kv.get(LINE) as IDBRequest<Line | undefined>
       if (value === undefined) kv.delete(key)
@@ -474,6 +586,7 @@ export class Store {
         line = { ...(named.result ?? { id: crypto.randomUUID(), settings: 0 }) }
         line.settings++
         kv.put(line, LINE)
+        tx.commit?.()
       }
       await finished(tx)
       this.#line = line!
@@ -495,7 +608,7 @@ export class Store {
   /** One read. An emptied database throws: it must not pass for "nothing". */
   #look<T>(ask: (tx: IDBTransaction) => IDBRequest<T>): Promise<T> {
     return this.#steady(async (idb) => {
-      const tx = idb.transaction([KV, PHOTOS])
+      const tx = begin(idb, [KV, PHOTOS])
       const [line, found] = await Promise.all([settled<Line | undefined>(tx.objectStore(KV).get(LINE)), settled(ask(tx))])
       if (this.#line && !line) throw vanished()
       return found
@@ -532,7 +645,7 @@ async function load(idb: IDBDatabase, copy: Copy | null): Promise<Loaded> {
     ])
     return { current, previous, line }
   }
-  const found = await look(idb.transaction(KV, 'readonly'))
+  const found = await look(begin(idb, KV))
   if (!copy) return found
   /** Whether a copy holds more than the database does. */
   const ahead = (have: Loaded, image: { line: string; rev: number }) =>
@@ -544,7 +657,7 @@ async function load(idb: IDBDatabase, copy: Copy | null): Promise<Loaded> {
       if (image) {
         const settings = await copy.settings(image.line)
         const { line, ...record } = image
-        const tx = idb.transaction(KV, 'readwrite', { durability: 'strict' })
+        const tx = begin(idb, KV, 'readwrite', true)
         const now = await look(tx)
         // Another tab may have put it back, or moved on, in the meantime.
         if (ahead(now, image)) {
@@ -565,26 +678,27 @@ async function load(idb: IDBDatabase, copy: Copy | null): Promise<Loaded> {
     console.warn('the second copy was not read', error)
     return found
   }
-  const whole = await look(idb.transaction(KV, 'readonly'))
+  const whole = await look(begin(idb, KV))
   if (whole.line?.restoring) whole.line = await restorePhotos(idb, copy, whole.line)
   return whole
 }
 
 async function restorePhotos(idb: IDBDatabase, copy: Copy, line: Line): Promise<Line> {
-  const here = (await settled(idb.transaction(PHOTOS).objectStore(PHOTOS).getAllKeys())).map(String)
+  const here = (await settled(begin(idb, PHOTOS).objectStore(PHOTOS).getAllKeys())).map(String)
   try {
     for (const ref of await copy.photoRefs()) {
       const photo = here.includes(ref) ? undefined : await copy.photo(ref)
       if (!photo) continue
-      const tx = idb.transaction(PHOTOS, 'readwrite')
+      const tx = begin(idb, PHOTOS, 'readwrite')
       tx.objectStore(PHOTOS).put(photo, ref)
+      tx.commit?.()
       await finished(tx)
     }
   } catch (error) {
     console.warn('not every picture is back yet', error)
     return line // The next opening goes on.
   }
-  const tx = idb.transaction(KV, 'readwrite')
+  const tx = begin(idb, KV, 'readwrite')
   const kv = tx.objectStore(KV)
   const now = (await settled<Line | undefined>(kv.get(LINE))) ?? line
   const done: Line = { id: now.id, settings: now.settings }
@@ -593,7 +707,8 @@ async function restorePhotos(idb: IDBDatabase, copy: Copy, line: Line): Promise<
   return done
 }
 
-function openDatabase(): Promise<IDBDatabase> {
+async function openDatabase(): Promise<IDBDatabase> {
+  await here
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION)
     let late = false
@@ -604,6 +719,7 @@ function openDatabase(): Promise<IDBDatabase> {
     request.onupgradeneeded = () => {
       request.result.createObjectStore(KV)
       request.result.createObjectStore(PHOTOS)
+      request.transaction!.commit?.()
     }
     request.onsuccess = () => {
       const db = request.result

@@ -290,9 +290,16 @@ test('a browser that loses the days brings them back, with no connection', async
   await logDiet(b)
   await b.ready('one')
   await b.stop()
-  // Twice: what was put back must itself be safe.
-  for (let n = 0; n < 2; n++) {
-    // With the app still open, as when a browser closes the connection under it.
+  // Three times: what was put back must itself be safe. First with the app
+  // still open, as when a browser closes the connection under it. Then while it
+  // is closed, so that opening it has to notice.
+  for (let n = 0; n < 3; n++) {
+    if (n > 0) {
+      await b.back(one)
+      await b.open('/privacy/')
+      await b.browser.waitFor(() => location.pathname === '/privacy/' && document.readyState === 'complete')
+      await b.stop()
+    }
     const gone = await b.browser.eval(
       () =>
         new Promise((resolve) => {
@@ -302,6 +309,20 @@ test('a browser that loses the days brings them back, with no connection', async
         }),
     )
     assert.equal(gone, 'gone')
+    if (n === 0) {
+      // The open page puts it back as soon as it looks. (Left in the middle of
+      // that, Safari's engine would hold the new database shut: issue 47.)
+      await b.browser.eval(() => void document.dispatchEvent(new Event('visibilitychange')))
+      await b.browser.waitFor(async () => {
+        if (!(await indexedDB.databases()).some(({ name }) => name === 'drome')) return false
+        const ask = (request) => new Promise((resolve, reject) => ((request.onsuccess = () => resolve(request.result)), (request.onerror = reject)))
+        const db = await ask(indexedDB.open('drome'))
+        const kv = db.transaction('kv').objectStore('kv')
+        const [image, line] = await Promise.all([ask(kv.get('image')), ask(kv.get('line'))])
+        db.close()
+        return image && line && !line.restoring
+      })
+    }
     await b.open('/app/?again=' + n)
     await dietLogged(b)
   }
@@ -314,6 +335,63 @@ test('a browser that loses the days brings them back, with no connection', async
   await bothLogged()
   await b.open()
   await bothLogged()
+})
+
+test('a page that is left while it saves does not lock the next one out', async (t) => {
+  const b = await begin(t)
+  await b.open()
+  await start(b)
+  await b.ready('one')
+  for (let n = 0; n < 14; n++) {
+    // Tap, and leave while that is being saved. The page after it must work.
+    await b.browser.eval(
+      (ms) => {
+        ;[...document.querySelectorAll('button')].find((button) => / diet /.test(button.getAttribute('aria-label') ?? '')).click()
+        setTimeout(() => (location.href = '/privacy/'), ms)
+      },
+      n,
+    )
+    await b.browser.waitFor(() => location.pathname === '/privacy/' && document.readyState === 'complete')
+    await b.open()
+    await b.see('Day 1 of 75')
+    const was = await b.browser.eval(() => document.body.innerText)
+    await b.browser.eval(() => [...document.querySelectorAll('button')].find((button) => / junk /.test(button.getAttribute('aria-label') ?? '')).click())
+    await b.browser.waitFor((was) => document.body.innerText !== was, { args: [was] })
+  }
+})
+
+test('when the browser restarts its storage, Drome comes back by itself and says which tap was lost', async (t) => {
+  const b = await begin(t)
+  await b.open()
+  await start(b)
+  await b.ready('one')
+  await b.stop()
+  // What Safari does to a page whose storage process ended. Only a reload cures it.
+  const cut = (tap) =>
+    b.browser.eval((tap) => {
+      const error = (name, text) => () => {
+        throw new DOMException(text, name)
+      }
+      IDBFactory.prototype.open = error('UnknownError', 'Connection to Indexed Database server lost. Refresh the page to try again')
+      IDBDatabase.prototype.transaction = error('InvalidStateError', 'The database connection is closing.')
+      window.stale = true
+      if (tap) [...document.querySelectorAll('button')].find((button) => button.getAttribute('aria-label') === 'Attest diet kept today').click()
+      else document.dispatchEvent(new Event('visibilitychange'))
+    }, tap)
+  const fresh = () => b.browser.waitFor(() => !window.stale && document.readyState === 'complete')
+
+  await cut(false) // Coming back to it is enough.
+  await fresh()
+  await b.see('Day 1 of 75')
+  assert.equal(await b.browser.eval(() => document.querySelector('dialog[open]')), null)
+
+  await b.open() // By hand, so that it is not taken for a page that reloads in circles.
+  await b.see('Day 1 of 75')
+  await cut(true)
+  await fresh()
+  await b.see('Your last tap wasn’t saved')
+  await b.tap('OK')
+  await logDiet(b)
 })
 
 test('a page kept from before a deploy finds its way to the new one', async (t) => {

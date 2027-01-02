@@ -66,10 +66,14 @@ export function App() {
       model.refresh()
       onForeground()
     }
+    // By the Back button, the page may be the very one that was left.
+    const shown = (event: PageTransitionEvent) => event.persisted && back()
     document.addEventListener('visibilitychange', back)
+    addEventListener('pageshow', shown)
     const minute = setInterval(() => document.visibilityState === 'visible' && model.refresh(), 60_000)
     return () => {
       document.removeEventListener('visibilitychange', back)
+      removeEventListener('pageshow', shown)
       clearInterval(minute)
     }
   }, [])

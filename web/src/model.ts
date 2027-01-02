@@ -7,6 +7,7 @@ import { batch, computed, signal } from '@preact/signals'
 import { CoreError } from './core/bridge'
 import { addDays, now } from './core/clock'
 import { askToKeepData, SaveError, type Store, type WriteOptions } from './core/store'
+import { alertNotice } from './net/notice'
 import {
   MAX_WATER_PER_LOG_ML,
   type BackfilledDay,
@@ -96,6 +97,11 @@ export function attachStore(opened: Store): void {
   store = opened
   storageWorks.value = opened.durable
   opened.onOutsideChange(refresh)
+  if (opened.lostTap)
+    alertNotice.value = {
+      title: 'Your last tap wasn’t saved',
+      message: 'This browser restarted its storage just then. Everything before that is safe. Please log it again.',
+    }
   refresh()
 }
 
@@ -114,6 +120,10 @@ export function refresh(): void {
 
 export function report(error: unknown): void {
   console.error(error)
+  if (error instanceof SaveError && error.unsure) {
+    alertNotice.value = { title: 'Check before you log it again', message: error.message }
+    return
+  }
   lastError.value =
     error instanceof SaveError || error instanceof CoreError ? error.message : String(error)
 }
@@ -126,7 +136,7 @@ export async function save<R>(
   options?: WriteOptions,
 ): Promise<{ value: R } | null> {
   try {
-    const value = await store.write(change, options)
+    const value = await store.write(change, { ...options, tap: true })
     refresh()
     void askToKeepData()
     changeListeners.forEach((listener) => listener())

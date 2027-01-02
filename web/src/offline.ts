@@ -58,7 +58,8 @@ function keepUpToDate(registration: ServiceWorkerRegistration): void {
   })
 }
 
-function busy(): boolean {
+/** Something is open or half typed, and a reload would lose it. */
+export function busy(): boolean {
   if (!location.pathname.startsWith('/app/') || document.querySelector('dialog[open]')) return true
   const fields = document.querySelectorAll<HTMLInputElement>('input:not([type=checkbox], [type=radio], [type=range]), textarea')
   return Array.from(fields).some((field) => field.value !== field.defaultValue && field.value !== '')
