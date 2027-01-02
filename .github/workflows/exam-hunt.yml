@@ -19,17 +19,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { browsers: 8, busy: 0, mode: copy }
-          - { browsers: 8, busy: 4, mode: copy }
-          - { browsers: 5, busy: 0, mode: copy }
+        browsers: [5, 8]
+        busy: [0, 4]
+        mode: [copy, fast]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
       - run: cd web && npm ci && npm install --no-save playwright@1.63.0 && npx playwright install --with-deps chromium
-      - run: node exams/hunt/hunt.mjs 4 ${{ matrix.browsers }} ${{ matrix.busy }} found ${{ matrix.mode }}
+      - run: node exams/hunt/hunt.mjs 9 ${{ matrix.browsers }} ${{ matrix.busy }} found ${{ matrix.mode }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
