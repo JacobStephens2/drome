@@ -1,0 +1,46 @@
+{"opening > day":8,"trouble > tries again > opening > day":1,"day":2,"opening > day > opening > day":1,"day > day":5,"opening > opening > day":1,"nothing":1,"opening > trouble > tries again > day":1}
+{"part":"trouble","engine":"chromium","trouble":"close","seed":71,"rounds":60,"acked":472,"refused":0,"inflight":{"landed":0,"lost":0},"faults":60,"failures":0,"secs":55}
+{"part":"trouble","engine":"firefox","trouble":"close","seed":71,"rounds":60,"acked":449,"refused":0,"inflight":{"landed":0,"lost":0},"faults":60,"failures":0,"secs":106}
+{"part":"trouble","engine":"webkit","trouble":"close","seed":71,"rounds":60,"acked":444,"refused":0,"inflight":{"landed":0,"lost":0},"faults":60,"failures":0,"secs":143}
+{"part":"control","engine":"webkit","opened":140,"dropouts":{"unknown error: Session terminated without a reply":2},"secs":262}
+{"part":"life","engine":"firefox","seed":41,"days":"0-18","visits":30,"taps":265,"calls":256,"failures":0,"secs":131}
+{"part":"life","engine":"firefox","seed":41,"days":"19-37","visits":55,"taps":508,"calls":498,"failures":0,"secs":133}
+{"part":"life","engine":"firefox","seed":41,"days":"38-56","visits":71,"taps":716,"calls":721,"failures":0,"secs":91}
+{"part":"life","engine":"firefox","seed":41,"days":"57-74","visits":99,"taps":942,"calls":937,"failures":0,"secs":122}
+{"part":"sync","engine":"firefox","secondEngine":"chromium","seed":41,"failures":0,"secs":15}
+{"part":"life","engine":"webkit","seed":41,"days":"0-18","visits":30,"taps":265,"calls":256,"failures":0,"secs":133}
+{"part":"life","engine":"webkit","seed":41,"days":"19-37","visits":55,"taps":508,"calls":498,"failures":0,"secs":137}
+{"part":"life","engine":"webkit","seed":41,"days":"38-56","visits":71,"taps":716,"calls":721,"failures":0,"secs":104}
+{"part":"life","engine":"webkit","seed":41,"days":"57-74","visits":99,"taps":942,"calls":937,"failures":0,"secs":132}
+{"part":"sync","engine":"webkit","secondEngine":"chromium","seed":41,"failures":0,"secs":15}
+{"part":"life","engine":"chromium","seed":41,"days":"0-18","visits":30,"taps":265,"calls":256,"failures":0,"secs":65}
+{"part":"life","engine":"chromium","seed":41,"days":"19-37","visits":55,"taps":508,"calls":498,"failures":0,"secs":61}
+{"part":"life","engine":"chromium","seed":41,"days":"38-56","visits":71,"taps":716,"calls":721,"failures":0,"secs":56}
+{"part":"life","engine":"chromium","seed":41,"days":"57-74","visits":99,"taps":942,"calls":937,"failures":0,"secs":72}
+{"part":"sync","engine":"chromium","secondEngine":"webkit","seed":41,"failures":0,"secs":13}
+{"part":"trouble","engine":"chromium","trouble":"disk","seed":71,"rounds":30,"acked":227,"refused":23,"inflight":{"landed":0,"lost":0},"faults":30,"failures":0,"secs":44}
+{"part":"trouble","engine":"firefox","trouble":"disk","seed":71,"rounds":30,"acked":236,"refused":5,"inflight":{"landed":0,"lost":0},"faults":30,"failures":0,"secs":70}
+{"part":"trouble","engine":"webkit","trouble":"disk","seed":71,"rounds":30,"acked":227,"refused":6,"inflight":{"landed":0,"lost":0},"faults":30,"failures":0,"secs":103}
+{"part":"guest","engine":"chromium","seed":71,"rounds":60,"cuts":19,"failedReads":13,"kills":11,"reloads":11,"pours":119,"offline":2,"triedAgain":12,"lost":4,"failures":0,"secs":46}
+{"part":"guest","engine":"firefox","seed":71,"rounds":60,"cuts":17,"failedReads":16,"kills":8,"reloads":14,"pours":112,"offline":5,"triedAgain":25,"failures":0,"secs":64}
+{"part":"guest","engine":"webkit","seed":71,"rounds":60,"cuts":16,"failedReads":19,"kills":13,"reloads":9,"pours":128,"offline":1,"triedAgain":14,"lost":2,"failures":0,"secs":90}
+{"part":"kill","engine":"chromium","seed":71,"mode":"log","kills":100,"inflight":{"landed":18,"lost":26},"idle":53,"boot":12,"acked":681,"refused":0,"failures":0,"secs":209}
+{"part":"kill","engine":"chromium","seed":71,"mode":"start","kills":40,"inflight":{"landed":14,"lost":8},"idle":17,"boot":6,"acked":372,"refused":0,"failures":0,"secs":86}
+{"part":"kill","engine":"firefox","seed":71,"mode":"log","kills":100,"inflight":{"landed":16,"lost":42},"idle":39,"boot":10,"acked":598,"refused":0,"failures":0,"secs":480}
+{"part":"kill","engine":"firefox","seed":71,"mode":"start","kills":40,"inflight":{"landed":14,"lost":11},"idle":14,"boot":4,"acked":276,"refused":0,"failures":0,"secs":176}
+{"part":"kill","engine":"webkit","seed":71,"mode":"log","kills":100,"inflight":{"landed":16,"lost":42},"idle":38,"boot":12,"acked":622,"refused":0,"failures":1,"secs":241}
+{"part":"kill","engine":"webkit","seed":71,"mode":"start","kills":40,"inflight":{"landed":10,"lost":15},"idle":14,"boot":4,"acked":233,"refused":0,"failures":0,"secs":105}
+{"part":"trouble","engine":"chromium","trouble":"quota","seed":71,"rounds":60,"acked":448,"refused":23,"inflight":{"landed":0,"lost":0},"faults":126,"failures":0,"secs":61}
+{"part":"trouble","engine":"firefox","trouble":"quota","seed":71,"rounds":60,"acked":428,"refused":24,"inflight":{"landed":0,"lost":0},"faults":124,"failures":0,"secs":107}
+{"part":"trouble","engine":"webkit","trouble":"quota","seed":71,"rounds":60,"acked":419,"refused":23,"inflight":{"landed":0,"lost":0},"faults":124,"failures":0,"secs":145}
+{"part":"trouble","engine":"chromium","trouble":"realtabs","seed":71,"rounds":25,"acked":600,"refused":0,"inflight":{"landed":0,"lost":0},"faults":0,"failures":0,"secs":116}
+{"part":"trouble","engine":"chromium","trouble":"reload","seed":71,"rounds":120,"acked":335,"refused":0,"inflight":{"landed":25,"lost":72},"faults":0,"failures":0,"secs":40}
+{"part":"trouble","engine":"firefox","trouble":"reload","seed":71,"rounds":120,"acked":317,"refused":0,"inflight":{"landed":54,"lost":42},"faults":0,"failures":0,"secs":104}
+{"part":"trouble","engine":"webkit","trouble":"reload","seed":71,"rounds":120,"acked":294,"refused":0,"inflight":{"landed":57,"lost":59},"faults":0,"failures":0,"secs":147}
+{"part":"trouble","engine":"chromium","trouble":"silent","seed":71,"rounds":8,"acked":30,"refused":0,"inflight":{"landed":0,"lost":0},"faults":8,"failures":0,"secs":102}
+{"part":"trouble","engine":"firefox","trouble":"silent","seed":71,"rounds":8,"acked":28,"refused":0,"inflight":{"landed":0,"lost":0},"faults":8,"failures":0,"secs":109}
+{"part":"trouble","engine":"webkit","trouble":"silent","seed":71,"rounds":8,"acked":26,"refused":0,"inflight":{"landed":0,"lost":0},"faults":8,"failures":0,"secs":105}
+{"part":"kill storage process","engine":"webkit","seed":71,"mode":"log","kills":100,"inflight":{"landed":11,"lost":47},"idle":39,"boot":12,"acked":676,"refused":0,"failures":0,"secs":271}
+{"part":"trouble","engine":"chromium","trouble":"tabs","seed":71,"rounds":25,"acked":600,"refused":0,"inflight":{"landed":0,"lost":0},"faults":0,"failures":0,"secs":150}
+{"part":"trouble","engine":"firefox","trouble":"tabs","seed":71,"rounds":25,"acked":600,"refused":0,"inflight":{"landed":0,"lost":0},"faults":0,"failures":0,"secs":218}
+{"part":"trouble","engine":"webkit","trouble":"tabs","seed":71,"rounds":25,"acked":600,"refused":0,"inflight":{"landed":0,"lost":0},"faults":0,"failures":0,"secs":413}

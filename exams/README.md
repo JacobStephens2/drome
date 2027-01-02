@@ -39,6 +39,33 @@ programs at the paths in its first lines. The other folders were run from here.
 | Issue 47, WebKit | 8626715 | `tabs 41 25`: 25 rounds, 600 pours, 0 failures. `STORAGE=1 kill.mjs`, seeds 1 and 2: 100 kills, 644 logs, none wrongly called unsaved, 0 failures. `restart.mjs`: 22 rounds, back by itself in about 0.6 s, both messages about a lost tap true |
 | 75 days + sync + storage wipe, WebKit | 8626715 (seed 21); just before it (seeds 4, 15, 16) | 4 full runs, 0 failures |
 
+### Final version, `48d630c` (issue 48)
+
+Everything below ran on one and the same build. Raw lines: `storage/results-48d630c.jsonl`.
+
+| Exam | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| 75 days offline, then sync and storage wipe (seed 41) | 0 failures | 0 failures | 0 failures |
+| Browser killed: 100 while logging, 40 while starting over | 0 lost | 0 lost | 0 lost, 1 driver dropout |
+| Guest account, 60 rounds of cuts, kills, failed reads and lost storage | 0 failures | 0 failures | 0 failures |
+| Reload 120, dropped connection 60, full quota 60, full disk 30, silent storage 8, two tabs 25 | 0 failures | 0 failures | 0 failures |
+| Two real tabs, 25 rounds | 0 failures | | |
+| Storage process killed, 100 | | | 0 failures |
+| Storage process killed while opening, 21 (`boot.mjs`) | | | the day came back in 20; once the kill came before any of Drome had arrived |
+
+- Chrome 153 on GitHub: [20,125 kills](https://github.com/JacobStephens2/drome/actions/runs/53268633665), 85 wiped databases, 0 days lost. The two versions before it: [19,966](https://github.com/JacobStephens2/drome/actions/runs/53261763749) and [19,603](https://github.com/JacobStephens2/drome/actions/runs/53264020243), 181 wiped, 0 lost.
+- Rules: 83,000 new histories with 970,000 calls, 0 differences from the native core. Run on `a59e8ae`, whose core is the same file byte for byte.
+
+What these runs found:
+
+- App, fixed in `a59e8ae`: storage that restarted while Drome was opening left a screen whose "Try again" could not work.
+- App, fixed in `48d630c`: with a full disk, Chromium users waited five seconds for a message that did not name the cause.
+- Exam: `guest.mjs` took "Never backed up" for "Backed up", and used the message for storage that is gone for good on reads that fail once.
+- Exam: `person.js` expected "Un-mark" to go away for the outdoor slot. With a second outdoor workout it stays, as on the iPhone.
+- Exam: in `fuzz` the tester's own model disagreed 4 times in 3,000 garbled histories, where both cores agree: it does not read `{"Diet": null}` as Diet, and it loses track of the challenge after a garbled sync answer.
+- Not explained: after a full disk, a Chromium tab can stop loading anything of the app's, about once in 200 rounds. It was as frequent before these fixes (2 in 442 rounds on `54d7913`, 2 in 470 on `48d630c`). The server is never asked for the page, a time limit in the service worker did not help, and a new tab loads.
+- WebKit's driver drops out with no Drome at all: 2 of 140 openings of a bare page (`control.mjs`).
+
 `results*` files hold the raw lines. Notes for reading them:
 
 - The 836 kills on 41cd248 missed a real loss, because they used Chrome 159. Chrome 153 deletes its
