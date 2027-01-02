@@ -30,15 +30,20 @@ programs at the paths in its first lines. The other folders were run from here.
 |---|---|---|
 | Rules | 1600403 (core unchanged since) | 2.1 million histories, 10 million calls, 0 differences; all 8 planted faults caught |
 | Browser killed | 41cd248 | 836 kills, 5,300 acknowledged logs, 0 lost, doubled or damaged |
+| Browser killed, with the second copy | 54d7913 | Chromium 130, WebKit 140, Firefox 40: 0 lost, doubled or damaged |
+| Chrome 153 killed on GitHub (`hunt/`) | 54d7913 | [run 1](https://github.com/JacobStephens2/drome/actions/runs/53241867857) and [run 2](https://github.com/JacobStephens2/drome/actions/runs/53243473859): 34,695 kills, Chrome threw its database away 150 times, 0 days lost |
+| Storage faults, with the second copy | 54d7913 | reload, dropped connection and full disk in three engines: nothing lost |
 | Storage faults | 41cd248 | reload, dropped connection, full disk and silent storage: nothing lost |
 | WebKit's storage process killed alone | 41cd248 | 100 rounds, 3 mismatches: a log the app said had failed was in fact saved |
 | 75 days + sync + storage wipe | 41cd248, 6db1064 | Chromium and Firefox twice, WebKit once: every device ends equal. WebKit's storage-wipe step still has to be run with the corrected script |
 
 `results*` files hold the raw lines. Notes for reading them:
 
-- The app's own kill test (`web/test/browser/store.test.mjs`) failed on GitHub three times. The one
-  time it said why, a killed Chromium reopened with no challenge at all. That never happened in
-  the kills above. See the issue about it before trusting a clean run here.
+- The 836 kills on 41cd248 missed a real loss, because they used Chrome 159. Chrome 153 deletes its
+  database after some kills (issue #46). Run kills against both: `CHROME=/path/to/chrome-headless-shell`.
+- WebKit's "Session terminated without a reply" is the driver dropping out, on old versions too.
+- `trouble.mjs` used to wait for good when the "Day 1 done" screen came up over the sheet it was
+  using. It now puts that screen away and goes on.
 - Firefox `reload`, seed 41, round 114 was the test's own fault: it stopped listening before
   the page was gone. Fixed; 240 further rounds were clean.
 - WebKit `tabs` stopped in its first round. The driver opens both tabs in one window. Not explained.
